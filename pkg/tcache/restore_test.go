@@ -379,3 +379,32 @@ func TestRestoreRefreshesAnOldLink(t *testing.T) {
 		t.Fatalf("download with an old link: status %d, %d bytes", resp.StatusCode, len(body))
 	}
 }
+
+// In forward-only mode the job hook is told "not ready", and every call, cache calls too, goes to GitHub.
+func TestForwardOnly(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "github "+r.URL.Path)
+	}))
+	defer github.Close()
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: "http://127.0.0.1:1", GitHubResultsURL: github.URL + "/", ForwardOnly: true}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("ready in forward-only mode: %v, %v", resp, err)
+	}
+	for _, path := range []string{
+		"/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
+		"/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+	} {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(body) != "github "+path {
+			t.Errorf("%s: got %q, want it forwarded to GitHub", path, body)
+		}
+	}
+}

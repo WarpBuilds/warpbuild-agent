@@ -26,6 +26,9 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// ForwardOnlyEnv is set by the agent for a server it starts in forward-only mode.
+const ForwardOnlyEnv = "WARPBUILD_TRANSPARENT_CACHE_FORWARD_ONLY"
+
 type Options struct {
 	Port int
 	// CacheBackendHost and AuthToken are used to call backend-cache.
@@ -34,6 +37,10 @@ type Options struct {
 	// GitHubResultsURL is the backup for GitHub's results address, used for calls that arrive
 	// before the job hook has set the real one, such as after a restart in the middle of a job.
 	GitHubResultsURL string
+	// ForwardOnly makes the server pass every call on to GitHub, cache calls too, and answer the
+	// ready check with "not ready". The agent uses it when the server keeps stopping, so a job
+	// that is already running goes on with GitHub's cache.
+	ForwardOnly bool
 	// DownloadLimitMBPerSec caps how fast the whole VM downloads from storage, in megabytes
 	// (1,000,000 bytes) per second. 0 means no cap.
 	DownloadLimitMBPerSec int
@@ -152,6 +159,13 @@ func newHandler(opts Options) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	if opts.ForwardOnly {
+		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
+		})
+		mux.HandleFunc("/", s.forward)
+		return mux
+	}
 	mux.HandleFunc("POST /_warpbuild/ready", s.ready)
 	mux.HandleFunc("POST "+twirpPrefix+"CreateCacheEntry", s.createEntry)
 	mux.HandleFunc("POST "+twirpPrefix+"FinalizeCacheEntryUpload", s.finalizeEntry)

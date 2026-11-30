@@ -23,6 +23,13 @@ const transparentCacheMarker = ".warpbuild-transparent-cache"
 // jobHookFunction is the name of the function in prerun.sh that points a job at the cache server.
 const jobHookFunction = "transparent_cache_setup"
 
+// A cache server that runs for less than quickFailure has failed quickly. After quickFailures of
+// those in a row it is started in forward-only mode.
+const (
+	quickFailure  = 30 * time.Second
+	quickFailures = 3
+)
+
 type TransparentCacheHook struct{}
 
 var _ manager.IPreStartHook = &TransparentCacheHook{}
@@ -103,17 +110,37 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	}
 
 	// The server is a child of the agent, not of the runner, so the runner's end-of-job clean-up
-	// cannot kill it. Every artifact call of the job goes through it, so it is started again if it
-	// ever stops. While it is down at job start, the job hook falls back to GitHub.
+	// cannot kill it. Every cache and artifact call of the job goes through it, so it is started
+	// again if it ever stops, with a longer wait each time. While it is down at job start, the
+	// job hook falls back to GitHub.
+	//
+	// A server that stops soon after its start, quickFailures times in a row, is not going to
+	// work on this VM. From then on it is started in forward-only mode: it passes every call on
+	// to GitHub, so a job that is already running goes on with GitHub's cache.
 	if exe, err := os.Executable(); err != nil {
 		log.Logger().Errorf("transparent cache: failed to start the cache server: %v", err)
 	} else {
 		go func() {
+			failures, forwardOnly := 0, false
 			for {
 				cmd := exec.Command(exe, "--launch-transparent-cache", "--settings", tc.SettingsFile)
 				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-				log.Logger().Errorf("transparent cache: the cache server stopped, starting it again: %v", cmd.Run())
-				time.Sleep(time.Second)
+				if forwardOnly {
+					cmd.Env = append(os.Environ(), tcache.ForwardOnlyEnv+"=1")
+				}
+				started := time.Now()
+				err := cmd.Run()
+				if time.Since(started) < quickFailure {
+					failures++
+				} else {
+					failures = 1
+				}
+				if failures >= quickFailures && !forwardOnly {
+					forwardOnly = true
+					log.Logger().Errorf("transparent cache: the cache server stopped %d times in a row, from now on it only forwards to GitHub", failures)
+				}
+				log.Logger().Errorf("transparent cache: the cache server stopped, starting it again: %v", err)
+				time.Sleep(min(time.Second<<min(failures-1, 4), 10*time.Second))
 			}
 		}()
 	}

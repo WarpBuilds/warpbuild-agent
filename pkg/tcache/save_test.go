@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
@@ -273,4 +274,22 @@ func TestSaveSameKeyTwice(t *testing.T) {
 	if status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":1048576}`); status != http.StatusNotFound {
 		t.Fatalf("second finalize: status %d, %v", status, res)
 	}
+}
+
+// A save that was given up half way must not block its key for the rest of the job.
+func TestSaveAfterAGivenUpUpload(t *testing.T) {
+	old := uploadIdleAfter
+	uploadIdleAfter = 200 * time.Millisecond
+	defer func() { uploadIdleAfter = old }()
+
+	backend, base, _ := startSave(t) // the first upload of k1, never finished
+	time.Sleep(300 * time.Millisecond)
+
+	status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create after a given-up upload: status %d, %v", status, res)
+	}
+	data := randomBytes(1 << 20)
+	put(t, res["signed_upload_url"].(string), data)
+	finishSave(t, backend, base, "1048576", data)
 }

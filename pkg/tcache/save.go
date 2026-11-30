@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -50,7 +51,14 @@ type entry struct {
 	buf       bytes.Buffer
 	nextBlock int
 	nextPart  int
+
+	// active is when the client last sent something for this upload, in Unix nanoseconds.
+	active atomic.Int64
 }
+
+// An upload with no call from its client for this long is given up, so a new save of the same key
+// can start. Without it, a save that failed half way would block its key until the VM is gone.
+var uploadIdleAfter = 2 * time.Minute
 
 func entryKey(key, version string) string { return key + "\x00" + version }
 
@@ -128,9 +136,15 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	// A finalize names its upload by key and version only, so one key can have one upload at a
 	// time. A second one, as from two Docker builds that export the same layer, is told the key
 	// exists: the first upload stores it.
-	if _, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
-		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
-		return
+	if id, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
+		v, ok := s.entries.Load(id)
+		if ok && time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter {
+			twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
+			return
+		}
+		// The earlier upload was given up. Its parts are left to storage's own clean-up.
+		s.entries.Delete(id)
+		s.entryIDs.Delete(entryKey(req.Key, req.Version))
 	}
 
 	var res proxy.ReserveCacheResponse
@@ -162,7 +176,9 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
 		return
 	}
-	s.entries.Store(id, &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, nextPart: 1})
+	e := &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, nextPart: 1}
+	e.active.Store(time.Now().UnixNano())
+	s.entries.Store(id, e)
 
 	// The Azure SDK in both clients accepts this shape: an Azurite-style path and a sig.
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -181,6 +197,8 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := v.(*entry)
+	e.active.Store(time.Now().UnixNano())
+	defer func() { e.active.Store(time.Now().UnixNano()) }()
 
 	var err error
 	q := r.URL.Query()
