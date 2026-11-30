@@ -246,6 +246,19 @@ func TestForward(t *testing.T) {
 	if _, body := get(t, srv.URL+call); string(body) != "real "+call {
 		t.Fatalf("after ready: %q", body)
 	}
+
+	// A cache call that is not JSON, as from sccache, goes to GitHub's cache too.
+	for _, method := range []string{"CreateCacheEntry", "FinalizeCacheEntryUpload", "GetCacheEntryDownloadURL"} {
+		resp, err := http.Post(srv.URL+twirpPrefix+method, "application/protobuf", strings.NewReader("\n\x01k"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(body) != "real "+twirpPrefix+method {
+			t.Fatalf("%s as protobuf: %q", method, body)
+		}
+	}
 }
 
 func TestRestoreStalledPiece(t *testing.T) {

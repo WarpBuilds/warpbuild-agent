@@ -166,11 +166,22 @@ func newHandler(opts Options) http.Handler {
 		mux.HandleFunc("/", s.forward)
 		return mux
 	}
+	// The cache calls are served for clients that send JSON: actions/cache and BuildKit. A client
+	// that sends protobuf, as sccache does, is passed on to GitHub's cache like any other call.
+	jsonOnly := func(handle http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				s.forward(w, r)
+				return
+			}
+			handle(w, r)
+		}
+	}
 	mux.HandleFunc("POST /_warpbuild/ready", s.ready)
-	mux.HandleFunc("POST "+twirpPrefix+"CreateCacheEntry", s.createEntry)
-	mux.HandleFunc("POST "+twirpPrefix+"FinalizeCacheEntryUpload", s.finalizeEntry)
+	mux.HandleFunc("POST "+twirpPrefix+"CreateCacheEntry", jsonOnly(s.createEntry))
+	mux.HandleFunc("POST "+twirpPrefix+"FinalizeCacheEntryUpload", jsonOnly(s.finalizeEntry))
 	mux.HandleFunc("PUT /devstoreaccount1/upload/{id}", s.upload)
-	mux.HandleFunc("POST "+twirpPrefix+"GetCacheEntryDownloadURL", s.getDownloadURL)
+	mux.HandleFunc("POST "+twirpPrefix+"GetCacheEntryDownloadURL", jsonOnly(s.getDownloadURL))
 	mux.HandleFunc("GET /download/{id}", s.download)
 	mux.HandleFunc("/", s.forward)
 	return mux
