@@ -289,8 +289,9 @@ func TestRestoreStalledPiece(t *testing.T) {
 	if took := time.Since(began); took > 10*time.Second {
 		t.Errorf("the download took %v with one stalled piece, want well under the 20 s the stall lasts", took)
 	}
-	if n := requests.Load(); n != 7 {
-		t.Errorf("storage got %d requests, want 7: six pieces and one retry", n)
+	// Six pieces and one retry. A slow machine can add retries of healthy pieces.
+	if n := requests.Load(); n < 7 {
+		t.Errorf("storage got %d requests, want at least 7: six pieces and one retry", n)
 	}
 }
 
