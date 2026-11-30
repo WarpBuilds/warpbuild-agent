@@ -197,13 +197,18 @@ transparent_cache_setup() {
     # on this VM, so WarpBuild's Docker actions hand it this address.
     echo "WARPBUILD_GITHUB_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
 
+    # ACTIONS_CACHE_URL is the address of GitHub's old cache service, which is gone. The setup-*
+    # actions still skip caching when it is not set, so it gets the same address.
+    local url
     if curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
-        echo "ACTIONS_RESULTS_URL=http://$address:$port/" >> "$GITHUB_ENV"
+        url="http://$address:$port/"
         echo "WarpBuild cache is on for this job."
     else
-        echo "ACTIONS_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
+        url="$github_url"
         echo "::warning::WarpBuild cache is not available for this job. Using GitHub's cache."
     fi
+    echo "ACTIONS_RESULTS_URL=$url" >> "$GITHUB_ENV"
+    echo "ACTIONS_CACHE_URL=$url" >> "$GITHUB_ENV"
 }
 ( transparent_cache_setup ) || true
 
