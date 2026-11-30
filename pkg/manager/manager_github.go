@@ -55,7 +55,7 @@ func (m *ghManager) StartRunner(ctx context.Context, opts *StartRunnerOptions) (
 	cmd := exec.CommandContext(ctx, m.Script, "--jitconfig", opts.JitToken)
 	cmd.Dir = m.RunnerDir
 
-	log.Logger().Infof("starting runner with command: %s", cmd.String())
+	log.Logger().Infof("starting runner with command: %s --jitconfig REDACTED", cmd.Path)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
