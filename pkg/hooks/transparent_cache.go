@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -18,6 +19,9 @@ const TRANSPARENT_CACHE_HOOK = "TRANSPARENT_CACHE_HOOK"
 // The marker file sits next to the job hook (prerun.sh), which reads it. It exists only when the
 // agent has patched the runner.
 const transparentCacheMarker = ".warpbuild-transparent-cache"
+
+// jobHookFunction is the name of the function in prerun.sh that points a job at the cache server.
+const jobHookFunction = "transparent_cache_setup"
 
 type TransparentCacheHook struct{}
 
@@ -45,29 +49,44 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	default:
 		return nil
 	}
-	tc := opts.StartRunnerOptions.AgentOptions.TransparentCache
-	if tc == nil {
-		// Off for this VM. Its disk may come from a VM that had it on: put the runner back.
-		if err := tcache.UnpatchRunner(runnerDir); err != nil {
-			log.Logger().Warnf("transparent cache: is off, and the runner could not be checked for a patch: %v", err)
-		}
-		return nil
-	}
 	var jobHook string
 	for _, env := range envs {
 		if env.Key == "ACTIONS_RUNNER_HOOK_JOB_STARTED" {
 			jobHook = env.Value
 		}
 	}
-	if jobHook == "" {
-		log.Logger().Errorf("transparent cache: no job hook configured, using GitHub's cache")
+	marker := filepath.Join(filepath.Dir(jobHook), transparentCacheMarker)
+
+	// The job hook is what tells the job where the cache server is. It is downloaded apart from
+	// the agent, so it can be an older one that does not know about this.
+	tc := opts.StartRunnerOptions.AgentOptions.TransparentCache
+	off := ""
+	switch script, err := os.ReadFile(jobHook); {
+	case tc == nil:
+		off = "it is not enabled"
+	case jobHook == "":
+		off = "no job hook is configured"
+	case err != nil || !bytes.Contains(script, []byte(jobHookFunction)):
+		off = "the job hook script does not support it"
+	}
+	if off != "" {
+		if tc != nil {
+			log.Logger().Errorf("transparent cache: off, %s. Using GitHub's cache", off)
+		}
+		// The disk may come from a VM that had it on, as a snapshot does: put the runner back and
+		// drop the marker, so the job hook does nothing.
+		if jobHook != "" {
+			os.Remove(marker)
+		}
+		if err := tcache.UnpatchRunner(runnerDir); err != nil {
+			log.Logger().Infof("transparent cache: is off, and the runner could not be checked for a patch: %v", err)
+		}
 		return nil
 	}
 
 	// Marker first, patch second. A patched runner with no marker breaks artifact calls, because
 	// nobody sets ACTIONS_RESULTS_URL. A marker with a stock runner is harmless: the runner
 	// overwrites what the job hook sets.
-	marker := filepath.Join(filepath.Dir(jobHook), transparentCacheMarker)
 	content := fmt.Sprintf("port=%d\naddress=%s\nrunner_dir=%s\ngithub_results_url=%s\n", tc.Port, tcache.VMAddress(), runnerDir, tc.GitHubResultsURL)
 	if err := os.WriteFile(marker, []byte(content), 0644); err != nil {
 		log.Logger().Errorf("transparent cache: marker not written, using GitHub's cache: %v", err)

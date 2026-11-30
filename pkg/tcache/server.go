@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
@@ -135,6 +136,9 @@ func newHandler(opts Options) http.Handler {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = downloadSlots
 	transport.TLSClientConfig = &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(0)}
+	// The answer must start within this time once the request is sent. Without it, a call that
+	// hangs would hang the job's step with it.
+	transport.ResponseHeaderTimeout = time.Minute
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
@@ -159,7 +163,7 @@ func newHandler(opts Options) http.Handler {
 }
 
 func Start(ctx context.Context, opts Options) error {
-	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts))}
+	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		srv.Close()
@@ -189,7 +193,10 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	var res proxy.GetCacheResponse
 	err = s.callBackend(r.Context(), "/get", proxy.GetCacheRequest{CacheKey: "warpbuild-ready-check", CacheVersion: "0"}, &res)
 	var backendErr *backendError
-	if err != nil && !(errors.As(err, &backendErr) && (backendErr.status == http.StatusNotFound || backendErr.status == http.StatusBadRequest)) {
+	// Only a cache miss counts. Any other answer, such as a runner that backend-cache does not
+	// know, would make every cache step of the job fail quietly.
+	miss := errors.As(err, &backendErr) && backendErr.status == http.StatusNotFound && strings.Contains(backendErr.body, cacheMissCode)
+	if err != nil && !miss {
 		log.Logger().Errorf("transparent cache: not ready: %v", err)
 		http.Error(w, "backend-cache is not reachable", http.StatusServiceUnavailable)
 		return

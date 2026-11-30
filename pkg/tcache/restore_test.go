@@ -125,6 +125,19 @@ func TestReady(t *testing.T) {
 		t.Fatalf("ready with backend up: %v, %v", resp, err)
 	}
 
+	// A backend that does not know this runner means not ready, though it answers.
+	unknown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"code":"IIP","message":"Cache meta invalid"}`)
+	}))
+	defer unknown.Close()
+	srvUnknown := httptest.NewServer(newHandler(Options{CacheBackendHost: unknown.URL, AuthToken: "token"}))
+	defer srvUnknown.Close()
+	resp, err = http.Post(srvUnknown.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("ready with a backend that does not know the runner: %v, %v", resp, err)
+	}
+
 	// A backend that cannot be reached means not ready.
 	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: "http://127.0.0.1:1", AuthToken: "token"}))
 	defer srv.Close()
@@ -218,7 +231,10 @@ func TestForward(t *testing.T) {
 	}
 
 	// Before the job hook has called, as after a restart in the middle of a job: the backup.
-	backend := httptest.NewServer(http.NotFoundHandler()) // a miss is all the ready check needs
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound) // a miss is all the ready check needs
+		fmt.Fprint(w, `{"sub_code":"NFE_001","message":"cache miss"}`)
+	}))
 	defer backend.Close()
 	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, GitHubResultsURL: backup.URL + "/"}))
 	defer srv.Close()
@@ -323,5 +339,42 @@ func TestRestoreStuckClientDoesNotBlockOthers(t *testing.T) {
 	// Without the fix this never finishes, so the wait can be long enough for a slow machine.
 	case <-time.After(time.Minute):
 		t.Fatal("a second download did not finish while another client was stuck")
+	}
+}
+
+func TestRestoreRefreshesAnOldLink(t *testing.T) {
+	old := linkRefreshAfter
+	linkRefreshAfter = 300 * time.Millisecond
+	defer func() { linkRefreshAfter = old }()
+
+	file := randomBytes(2 * pieceSize)
+	var lookups atomic.Int32
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		// Each lookup gives a new link, and only the newest one works.
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: fmt.Sprintf("%s/storage/%d", backendURL, lookups.Add(1))},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	mux.HandleFunc("GET /storage/{n}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("n") != fmt.Sprint(lookups.Load()) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	lookups.Add(1) // the first link has expired by the time the client uses the address
+	time.Sleep(400 * time.Millisecond)
+	if resp, body := get(t, res["signed_download_url"].(string)); resp.StatusCode != 200 || !bytes.Equal(body, file) {
+		t.Fatalf("download with an old link: status %d, %d bytes", resp.StatusCode, len(body))
 	}
 }

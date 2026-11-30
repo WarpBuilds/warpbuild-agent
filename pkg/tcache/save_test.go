@@ -31,6 +31,7 @@ type fakeBackend struct {
 	parts     map[int][]byte
 	committed []proxy.S3CompletedPart
 	saved     bool
+	failPuts  int // storage refuses this many part uploads
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -61,6 +62,12 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 			t.Errorf("part %d: no Content-Length", n)
 		}
 		f.mu.Lock()
+		if f.failPuts > 0 {
+			f.failPuts--
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		f.parts[n] = data
 		f.mu.Unlock()
 		w.Header().Set("ETag", fmt.Sprintf(`"etag-%d"`, n))
@@ -206,4 +213,42 @@ func TestSaveSinglePut(t *testing.T) {
 	want := randomBytes(1000)
 	put(t, uploadURL, want)
 	finishSave(t, backend, base, "1000", want)
+}
+
+// Storage refuses a part more often than the server tries it, so the client's own retry of the
+// block has to get it stored. Every part but the last must still be exactly partSize: R2 refuses
+// an upload whose parts differ in size. The blocks do not divide a part evenly.
+func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+	block := 5 << 20
+	blocks := 30
+
+	var want []byte
+	for i := 0; i < blocks; i++ {
+		data := randomBytes(block)
+		want = append(want, data...)
+		id := make([]byte, 64)
+		binary.BigEndian.PutUint32(id[16:], uint32(i))
+		url := uploadURL + "&comp=block&blockid=" + base64.URLEncoding.EncodeToString(id)
+		url = strings.NewReplacer("-", "%2B", "_", "%2F").Replace(url)
+		if i == 12 { // the block that fills the first part
+			backend.mu.Lock()
+			backend.failPuts = 3
+			backend.mu.Unlock()
+			req, _ := http.NewRequest(http.MethodPut, url, bytes.NewReader(data))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode == http.StatusCreated {
+				t.Fatalf("the block must fail while storage refuses its part: %v, %v", resp, err)
+			}
+			resp.Body.Close()
+		}
+		put(t, url, data)
+	}
+	put(t, uploadURL+"&comp=blocklist", nil)
+
+	finishSave(t, backend, base, fmt.Sprint(blocks*block), want)
+	if len(backend.committed) != 3 || len(backend.parts[1]) != partSize || len(backend.parts[2]) != partSize {
+		t.Fatalf("want two parts of %d bytes and a smaller last one, got %d parts of %d and %d bytes",
+			partSize, len(backend.committed), len(backend.parts[1]), len(backend.parts[2]))
+	}
 }

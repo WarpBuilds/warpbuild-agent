@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -50,12 +51,9 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lookup := proxy.GetCacheRequest{CacheKey: req.Key, CacheVersion: req.Version, RestoreKeys: req.RestoreKeys}
 	var res proxy.GetCacheResponse
-	err := s.callBackend(r.Context(), "/get", proxy.GetCacheRequest{
-		CacheKey:     req.Key,
-		CacheVersion: req.Version,
-		RestoreKeys:  req.RestoreKeys,
-	}, &res)
+	err := s.callBackend(r.Context(), "/get", lookup, &res)
 	if err != nil || res.CacheEntry == nil || res.S3 == nil {
 		// backend-cache answers a miss with an error. Any other failure is also a miss for the job.
 		log.Logger().Infof("transparent cache: miss for key %q: %v", req.Key, err)
@@ -66,7 +64,9 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 	idBytes := make([]byte, 16)
 	rand.Read(idBytes)
 	id := hex.EncodeToString(idBytes)
-	s.downloads.Store(id, res.S3.PreSignedURL)
+	// A later lookup must find the same file, not a newer one with the same prefix.
+	lookup.CacheKey, lookup.RestoreKeys = res.CacheEntry.CacheUserGivenKey, nil
+	s.downloads.Store(id, &storageLink{lookup: lookup, url: res.S3.PreSignedURL, issued: time.Now()})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
@@ -75,9 +75,39 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// A storage link works for 15 minutes. A client can ask for a download address long before it
+// uses it, and one download can run long, so an older link is replaced by a new one.
+var linkRefreshAfter = 10 * time.Minute
+
 type piece struct {
 	data []byte
 	err  error
+}
+
+// storageLink is the signed storage address of one file, with the lookup that gets a new one.
+type storageLink struct {
+	mu     sync.Mutex
+	lookup proxy.GetCacheRequest
+	url    string
+	issued time.Time
+}
+
+// storageURL returns a signed address that is young enough to use.
+func (s *server) storageURL(ctx context.Context, l *storageLink) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Since(l.issued) < linkRefreshAfter {
+		return l.url, nil
+	}
+	var res proxy.GetCacheResponse
+	if err := s.callBackend(ctx, "/get", l.lookup, &res); err != nil {
+		return "", err
+	}
+	if res.S3 == nil {
+		return "", fmt.Errorf("backend-cache gave no storage address")
+	}
+	l.url, l.issued = res.S3.PreSignedURL, time.Now()
+	return l.url, nil
 }
 
 // download streams one file to the client as a single reply. Behind it, the file is fetched from
@@ -88,7 +118,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown download", http.StatusNotFound)
 		return
 	}
-	storageURL := v.(string)
+	link := v.(*storageLink)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
@@ -115,7 +145,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		firstEnd = start
 	}
-	first, total, status, err := s.fetchPiece(ctx, storageURL, start, firstEnd)
+	first, total, status, err := s.fetchPiece(ctx, link, start, firstEnd)
 	if status == http.StatusRequestedRangeNotSatisfiable {
 		if ranged {
 			// A resume at or past the end of the file.
@@ -170,7 +200,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 			}
 			to := min(from+pieceSize-1, end)
 			go func() {
-				data, _, _, err := s.fetchPiece(ctx, storageURL, from, to)
+				data, _, _, err := s.fetchPiece(ctx, link, from, to)
 				<-s.slots
 				c <- piece{data, err}
 			}()
@@ -213,7 +243,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 // fetchPiece gets bytes from-to of a file from storage, and the file's total size. A try that
 // fails is repeated. A try that is slow gets a second one next to it on another connection, and
 // the first to finish wins: the slow connection is then closed and not used again.
-func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int64) ([]byte, int64, int, error) {
+func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int64) ([]byte, int64, int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -226,7 +256,7 @@ func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int
 	results := make(chan result, pieceTries)
 	try := func() {
 		go func() {
-			data, total, status, err := s.fetchPieceOnce(ctx, storageURL, from, to)
+			data, total, status, err := s.fetchPieceOnce(ctx, link, from, to)
 			results <- result{data, total, status, err}
 		}()
 	}
@@ -265,7 +295,11 @@ func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int
 	}
 }
 
-func (s *server) fetchPieceOnce(ctx context.Context, storageURL string, from, to int64) ([]byte, int64, int, error) {
+func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to int64) ([]byte, int64, int, error) {
+	storageURL, err := s.storageURL(ctx, link)
+	if err != nil {
+		return nil, 0, 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, storageURL, nil)
 	if err != nil {
 		return nil, 0, 0, redact.URLError(err)

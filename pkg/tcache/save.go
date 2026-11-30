@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
@@ -27,9 +28,13 @@ const (
 	// One entry is at most maxParts parts of partSize: 10 GB, the same limit as GitHub's cache.
 	maxParts = 160
 	partSize = 64 << 20
+	// backendTimeout is the longest one call to backend-cache may take.
+	backendTimeout = 30 * time.Second
 
 	// backend-cache's code for "cache entry already exists".
 	duplicateRequestCode = "FVE_002"
+	// cacheMissCode is in backend-cache's answer when a key is not found.
+	cacheMissCode = "NFE_001"
 )
 
 // entry is one save in progress. It lives in memory from CreateCacheEntry to FinalizeCacheEntryUpload.
@@ -59,6 +64,8 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, backendTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -247,35 +254,51 @@ func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Read
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if index < e.nextBlock {
-		// A retry of a block we already have.
-		return nil
-	}
 	if index > e.nextBlock {
 		return fmt.Errorf("block %d came before block %d", index, e.nextBlock)
 	}
-	before := e.buf.Len()
-	if _, err := io.Copy(&e.buf, body); err != nil {
-		e.buf.Truncate(before)
-		return err
+	if index == e.nextBlock {
+		before := e.buf.Len()
+		if _, err := io.Copy(&e.buf, body); err != nil {
+			e.buf.Truncate(before)
+			return err
+		}
+		e.nextBlock++
 	}
-	e.nextBlock++
+	// Also for a retry of a block we already have: its first try may have failed in this step.
+	return s.flushFullParts(ctx, e)
+}
 
-	if e.buf.Len() >= partSize {
-		return s.flush(ctx, e)
+// flushFullParts sends the collected blocks as parts of exactly partSize, and keeps the rest.
+// Storage wants every part but the last to be the same size. The caller holds e.mu.
+func (s *server) flushFullParts(ctx context.Context, e *entry) error {
+	for e.buf.Len() >= partSize {
+		if err := s.flush(ctx, e, partSize); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// flush sends the collected blocks as the next part. The caller holds e.mu.
-func (s *server) flush(ctx context.Context, e *entry) error {
-	etag, err := s.sendPart(ctx, e, e.nextPart, bytes.NewReader(e.buf.Bytes()), int64(e.buf.Len()))
+// flush sends the first n collected bytes as the next part, trying up to 3 times. The caller holds e.mu.
+func (s *server) flush(ctx context.Context, e *entry, n int) error {
+	var etag string
+	var err error
+	for try := 1; try <= 3; try++ {
+		if etag, err = s.sendPart(ctx, e, e.nextPart, bytes.NewReader(e.buf.Bytes()[:n]), int64(n)); err == nil {
+			break
+		}
+		log.Logger().Warnf("transparent cache: part %d not stored, try %d: %v", e.nextPart, try, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
 	e.parts[e.nextPart] = etag
 	e.nextPart++
-	e.buf.Reset()
+	e.buf.Next(n)
 	return nil
 }
 
@@ -297,11 +320,13 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.buf.Len() > 0 {
-		if err := s.flush(r.Context(), e); err != nil {
-			twirpError(w, http.StatusInternalServerError, "internal", err)
-			return
-		}
+	err := s.flushFullParts(r.Context(), e)
+	if err == nil && e.buf.Len() > 0 {
+		err = s.flush(r.Context(), e, e.buf.Len())
+	}
+	if err != nil {
+		twirpError(w, http.StatusInternalServerError, "internal", err)
+		return
 	}
 
 	var parts []proxy.S3CompletedPart
