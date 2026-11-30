@@ -31,7 +31,11 @@ type AgentOptions struct {
 	ExitFileLocation string `json:"exit_file_location"`
 	// WindowsOptions are options for the windows agent.
 	WindowsOptions *WindowsOptions `json:"windows_options"`
-	// TransparentCache is nil when transparent cache is off for this VM.
+	// SettingsFile is the agent's settings file. The cache server, which the agent starts as its
+	// own child, reads the same one.
+	SettingsFile string `json:"settings_file"`
+	// TransparentCache is nil when transparent cache is off for the job this VM is given. It is
+	// set when the job arrives, from the job's variables.
 	TransparentCache *TransparentCacheOptions `json:"transparent_cache"`
 	TelemetryPort    int                      `json:"telemetry_port"`
 	// CacheBackendHost + RunnerVerificationToken let a claude agent upload its deliverables to
@@ -40,8 +44,13 @@ type AgentOptions struct {
 	RunnerVerificationToken string `json:"runner_verification_token"`
 }
 
+// TransparentCacheVariable is the job variable that turns transparent cache on. The backend sets
+// it only for a job that gets it, because a VM can start before its organization is known. Its
+// value is the settings as JSON.
+const TransparentCacheVariable = "WARPBUILD_TRANSPARENT_CACHE"
+
 type TransparentCacheOptions struct {
-	// SettingsFile is passed to the cache server, which the agent starts as its own child.
+	// SettingsFile is passed to the cache server.
 	SettingsFile     string `json:"settings_file"`
 	Port             int    `json:"port"`
 	GitHubResultsURL string `json:"github_results_url"`
@@ -174,6 +183,17 @@ func (a *agentImpl) handleGithubAllocation(ctx context.Context, opts *StartAgent
 	log.Logger().Infof("Setting additonal environment variables")
 	for key, val := range *allocationDetails.GhRunnerApplicationDetails.Variables {
 		os.Setenv(key, val)
+	}
+
+	a.opts.TransparentCache = nil
+	if value := (*allocationDetails.GhRunnerApplicationDetails.Variables)[TransparentCacheVariable]; value != "" {
+		transparentCache := &TransparentCacheOptions{Port: 49161}
+		if err := json.Unmarshal([]byte(value), transparentCache); err != nil {
+			log.Logger().Errorf("transparent cache: off, the job's settings could not be read: %v", err)
+		} else {
+			transparentCache.SettingsFile = a.opts.SettingsFile
+			a.opts.TransparentCache = transparentCache
+		}
 	}
 
 	if opts.Manager.Provider == ProviderGithubCRI {

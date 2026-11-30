@@ -45,20 +45,16 @@ func (opts *ApplicationOptions) ApplyDefaults() {
 }
 
 type Settings struct {
-	Agent            *AgentSettings            `json:"agent"`
-	Runner           *RunnerSettings           `json:"runner"`
-	Telemetry        *TelemetrySettings        `json:"telemetry"`
-	Proxy            *ProxySettings            `json:"proxy"`
-	TransparentCache *TransparentCacheSettings `json:"transparent_cache"`
-	Sandbox          *SandboxSettings          `json:"sandbox"`
+	Agent     *AgentSettings     `json:"agent"`
+	Runner    *RunnerSettings    `json:"runner"`
+	Telemetry *TelemetrySettings `json:"telemetry"`
+	Proxy     *ProxySettings     `json:"proxy"`
+	Sandbox   *SandboxSettings   `json:"sandbox"`
 }
 
 func (s *Settings) ApplyDefaults() {
 	if s.Telemetry != nil {
 		s.Telemetry.ApplyDefaults()
-	}
-	if s.TransparentCache != nil {
-		s.TransparentCache.ApplyDefaults()
 	}
 }
 
@@ -94,8 +90,8 @@ type ProxySettings struct {
 	CacheBackendHost string `json:"cache_backend_host"`
 }
 
+// TransparentCacheSettings come with the job, in the variable manager.TransparentCacheVariable.
 type TransparentCacheSettings struct {
-	Enabled bool `json:"enabled"`
 	// Port is the port the cache server listens on.
 	//
 	// Default: 49161
@@ -315,33 +311,28 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			return err
 		}
 	} else if opts.LaunchTransparentCache {
-		if settings.TransparentCache == nil {
-			log.Logger().Errorf("transparent cache settings not configured")
+		// The agent starts this server for a job that has transparent cache on, and the server
+		// gets the job's variables from the agent.
+		var transparentCache TransparentCacheSettings
+		if err := json.Unmarshal([]byte(os.Getenv(manager.TransparentCacheVariable)), &transparentCache); err != nil {
+			log.Logger().Errorf("transparent cache settings not configured: %v", err)
 			return errors.New("transparent cache settings not configured")
 		}
+		transparentCache.ApplyDefaults()
 
 		if err := tcache.Start(ctx, tcache.Options{
-			Port:             settings.TransparentCache.Port,
+			Port:             transparentCache.Port,
 			CacheBackendHost: settings.Proxy.CacheBackendHost,
 			AuthToken:        settings.Agent.RunnerVerificationToken,
 
-			GitHubResultsURL:      settings.TransparentCache.GitHubResultsURL,
+			GitHubResultsURL:      transparentCache.GitHubResultsURL,
 			ForwardOnly:           os.Getenv(tcache.ForwardOnlyEnv) != "",
-			DownloadLimitMBPerSec: settings.TransparentCache.DownloadLimitMBPerSec,
+			DownloadLimitMBPerSec: transparentCache.DownloadLimitMBPerSec,
 		}); err != nil {
 			log.Logger().Errorf("failed to start transparent cache: %v", err)
 			return err
 		}
 	} else {
-		var transparentCache *manager.TransparentCacheOptions
-		if settings.TransparentCache != nil && settings.TransparentCache.Enabled {
-			transparentCache = &manager.TransparentCacheOptions{
-				SettingsFile:     opts.SettingsFile,
-				Port:             settings.TransparentCache.Port,
-				GitHubResultsURL: settings.TransparentCache.GitHubResultsURL,
-			}
-		}
-
 		telemetryPort := 0
 		if settings.Telemetry != nil {
 			telemetryPort = settings.Telemetry.Port
@@ -352,7 +343,7 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			PollingSecret:           settings.Agent.PollingSecret,
 			HostURL:                 settings.Agent.HostURL,
 			ExitFileLocation:        settings.Agent.ExitFileLocation,
-			TransparentCache:        transparentCache,
+			SettingsFile:            opts.SettingsFile,
 			TelemetryPort:           telemetryPort,
 			CacheBackendHost:        settings.Proxy.CacheBackendHost,
 			RunnerVerificationToken: settings.Agent.RunnerVerificationToken,
