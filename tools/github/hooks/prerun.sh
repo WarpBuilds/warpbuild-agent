@@ -193,6 +193,10 @@ transparent_cache_setup() {
         return 0
     fi
 
+    # GitHub's own address, for a build engine on another machine. It cannot reach the cache server
+    # on this VM, so WarpBuild's Docker actions hand it this address.
+    echo "WARPBUILD_GITHUB_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
+
     if curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
         echo "ACTIONS_RESULTS_URL=http://$address:$port/" >> "$GITHUB_ENV"
         echo "WarpBuild cache is on for this job."
