@@ -39,6 +39,10 @@ const (
 	minSlowAfter = 1500 * time.Millisecond
 	// windowTime is how long the pieces in flight of one download may take to arrive together.
 	windowTime = 2 * time.Second
+	// A download always may keep 2 fetched pieces waiting for its client. Every piece more comes
+	// out of downloadBudget, which all downloads on the VM share, so many downloads at once cannot
+	// fill the VM's memory. One download alone still gets its full window.
+	downloadBudget = 32
 )
 
 // getDownloadURL handles GetCacheEntryDownloadURL: look the key up at backend-cache and hand the
@@ -85,6 +89,10 @@ type piece struct {
 	data []byte
 	err  error
 }
+
+// piecePool holds the memory of pieces that were written to their client, for the next pieces.
+// Without it every piece is new memory, faster than it is given back.
+var piecePool = sync.Pool{New: func() any { return make([]byte, 0, pieceSize) }}
 
 // storageLink is the signed storage address of one file, with the lookup that gets a new one.
 type storageLink struct {
@@ -195,7 +203,12 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// client then waits for the next group. On a slow link a group of 16 takes longer than the 5
 	// seconds the cache step waits for data. So a download starts with a window of 2 pieces, and
 	// the window grows only as far as the measured speed fills it in windowTime.
-	window := 2
+	window, fromBudget := 2, 0
+	defer func() {
+		for range fromBudget {
+			<-s.budget
+		}
+	}()
 	tokens := make(chan struct{}, downloadSlots)
 	for range window {
 		tokens <- struct{}{}
@@ -249,6 +262,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 			t = time.Now()
 			_, failed = w.Write(p.data)
 			onClient += time.Since(t)
+			piecePool.Put(p.data[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
 		}
 		if failed != nil {
 			cancel()
@@ -259,8 +273,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		tokens <- struct{}{}
 		perSecond := float64(written) / time.Since(began).Seconds()
 		if window < downloadSlots && float64(window*pieceSize) < perSecond*windowTime.Seconds() {
-			window++
-			tokens <- struct{}{}
+			select {
+			case s.budget <- struct{}{}:
+				window, fromBudget = window+1, fromBudget+1
+				tokens <- struct{}{}
+			default:
+				// The VM's downloads hold as many pieces as they may. This one goes on at its window.
+			}
 		}
 	}
 	log.Logger().Infof("transparent cache: download of %d bytes ended after %s: waited %s for storage, %s for the client",
@@ -376,9 +395,10 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 
 	// Read in chunks, no faster than the VM's download limit. The limit is shared by every piece
 	// of every download, so many restores at once on a host cannot fill its network line.
-	var buf bytes.Buffer
+	// Room for exactly this piece: a buffer that grows by itself ends up twice as large.
+	buf := bytes.NewBuffer(piecePool.Get().([]byte))
 	for {
-		n, err := io.CopyN(&buf, resp.Body, limitChunk)
+		n, err := io.CopyN(buf, resp.Body, limitChunk)
 		if err == io.EOF {
 			return buf.Bytes(), total, resp.StatusCode, nil
 		}

@@ -186,6 +186,15 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		s.entries.Delete(id)
 		s.entryIDs.Delete(entryKey(req.Key, req.Version))
 	}
+	// An upload that its client gave up long ago still holds the blocks it had collected, up to
+	// one part of them. Each new save drops those, so a job with many saves does not pile them up.
+	s.entries.Range(func(id, v any) bool {
+		if e := v.(*entry); time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
+			s.entries.Delete(id)
+			s.entryIDs.CompareAndDelete(entryKey(e.key, e.version), id)
+		}
+		return true
+	})
 
 	var res proxy.ReserveCacheResponse
 	err := s.callBackend(r.Context(), "/reserve", proxy.ReserveCacheRequest{
@@ -263,7 +272,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 			}
 		case len(blockID) == 64:
 			// BuildKit: index is big-endian at bytes 16-19.
-			err = s.addBlock(r.Context(), e, int(binary.BigEndian.Uint32(blockID[16:20])), r.Body)
+			err = s.addBlock(r.Context(), e, int(binary.BigEndian.Uint32(blockID[16:20])), r.Body, r.ContentLength)
 		default:
 			err = fmt.Errorf("%w: block id of %d bytes", errUnsupported, len(blockID))
 		}
@@ -334,7 +343,11 @@ func (s *server) sendPart(ctx context.Context, e *entry, part int, body io.Reade
 }
 
 // addBlock collects one small block. Blocks must come in order.
-func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Reader) error {
+func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Reader, size int64) error {
+	// A block is held in memory until its part is full. BuildKit sends 1 MiB blocks, with their size.
+	if size < 0 || size > partSize {
+		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -343,7 +356,12 @@ func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Read
 	}
 	if index == e.nextBlock {
 		before := e.buf.Len()
-		if _, err := io.Copy(&e.buf, body); err != nil {
+		// A buffer that grows by itself ends up at twice a part. Past a quarter of a part it is
+		// given the room of one part and one block at once, and does not grow again.
+		if room := partSize + int(size); before > partSize/4 && e.buf.Cap() < room {
+			e.buf.Grow(room - before)
+		}
+		if _, err := io.Copy(&e.buf, io.LimitReader(body, size)); err != nil {
 			e.buf.Truncate(before)
 			return err
 		}
@@ -408,6 +426,8 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.active.Store(time.Now().UnixNano())
+	defer func() { e.active.Store(time.Now().UnixNano()) }()
 
 	// A finalize names its upload by key only, so it can be the finalize of an earlier upload of
 	// this key that was given up. Nothing is committed, or even flushed, before this upload's own
@@ -459,7 +479,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.entries.Delete(id)
-	s.entryIDs.Delete(entryKey(req.Key, req.Version))
+	s.entryIDs.CompareAndDelete(entryKey(req.Key, req.Version), id)
 
 	// The clients want entry_id as digits in a string.
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,6 +57,7 @@ type server struct {
 
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // see downloadSlots
+	budget    chan struct{} // see downloadBudget
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
 	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
@@ -149,7 +151,7 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget)}
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
@@ -174,6 +176,8 @@ func newHandler(opts Options) http.Handler {
 				s.forward(w, r)
 				return
 			}
+			// These calls are a few hundred bytes. Nothing on the VM may make the server read more.
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 			handle(w, r)
 		}
 	}
@@ -187,7 +191,12 @@ func newHandler(opts Options) http.Handler {
 	return mux
 }
 
+// memoryLimit is what the cache server tries to stay under. It is not a hard stop: past it the
+// server gives memory back sooner, so it leaves the VM's memory to the job.
+const memoryLimit = 768 << 20
+
 func Start(ctx context.Context, opts Options) error {
+	debug.SetMemoryLimit(memoryLimit)
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
