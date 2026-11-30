@@ -56,6 +56,22 @@ type TransparentCacheOptions struct {
 	GitHubResultsURL string `json:"github_results_url"`
 }
 
+// transparentCacheForJob reads the job's variables. It gives nil when the job does not have
+// transparent cache on, or its settings cannot be read: the job then uses GitHub's cache.
+func transparentCacheForJob(variables map[string]string, settingsFile string) *TransparentCacheOptions {
+	value := variables[TransparentCacheVariable]
+	if value == "" {
+		return nil
+	}
+	transparentCache := &TransparentCacheOptions{Port: 49161}
+	if err := json.Unmarshal([]byte(value), transparentCache); err != nil {
+		log.Logger().Errorf("transparent cache: off, the job's settings could not be read: %v", err)
+		return nil
+	}
+	transparentCache.SettingsFile = settingsFile
+	return transparentCache
+}
+
 type WindowsOptions struct {
 	ServiceName string `json:"service_name"`
 }
@@ -185,16 +201,7 @@ func (a *agentImpl) handleGithubAllocation(ctx context.Context, opts *StartAgent
 		os.Setenv(key, val)
 	}
 
-	a.opts.TransparentCache = nil
-	if value := (*allocationDetails.GhRunnerApplicationDetails.Variables)[TransparentCacheVariable]; value != "" {
-		transparentCache := &TransparentCacheOptions{Port: 49161}
-		if err := json.Unmarshal([]byte(value), transparentCache); err != nil {
-			log.Logger().Errorf("transparent cache: off, the job's settings could not be read: %v", err)
-		} else {
-			transparentCache.SettingsFile = a.opts.SettingsFile
-			a.opts.TransparentCache = transparentCache
-		}
-	}
+	a.opts.TransparentCache = transparentCacheForJob(*allocationDetails.GhRunnerApplicationDetails.Variables, a.opts.SettingsFile)
 
 	if opts.Manager.Provider == ProviderGithubCRI {
 		for key, val := range *allocationDetails.GhRunnerApplicationDetails.Variables {
