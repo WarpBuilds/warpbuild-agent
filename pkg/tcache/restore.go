@@ -21,8 +21,9 @@ import (
 const (
 	// A download is fetched from storage in pieces of pieceSize, many at once.
 	pieceSize = 8 << 20
-	// downloadSlots is how many pieces the whole VM fetches or holds in memory at once, across
-	// every download. It caps the VM's connections to storage and the server's memory.
+	// downloadSlots is how many pieces the whole VM fetches from storage at once, across every
+	// download. It caps the VM's connections to storage. A download also keeps at most this many
+	// fetched pieces waiting for its client.
 	downloadSlots = 16
 	// Bytes from storage are read limitChunk at a time. With a download limit, there is a pause in between.
 	limitChunk = 256 << 10
@@ -30,7 +31,10 @@ const (
 	// that is slow. Some connections to storage are many times slower than the rest, and the
 	// cache step gives up on a download after 5 seconds with no data.
 	pieceTries = 3
-	// minSlowAfter is the shortest time after which a try counts as slow.
+	// A try is slow when it takes slowFactor times as long as pieces usually do, and never
+	// before minSlowAfter. Measuring against the usual time keeps a network that is slow as a
+	// whole from having every piece fetched twice.
+	slowFactor   = 2
 	minSlowAfter = 1500 * time.Millisecond
 )
 
@@ -103,13 +107,21 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The first piece also tells us the size of the file.
+	// The first piece also tells us the size of the file. A HEAD only wants the size.
 	firstEnd := start + pieceSize - 1
 	if end >= 0 && end < firstEnd {
 		firstEnd = end
 	}
+	if r.Method == http.MethodHead {
+		firstEnd = start
+	}
 	first, total, status, err := s.fetchPiece(ctx, storageURL, start, firstEnd)
-	if status == http.StatusRequestedRangeNotSatisfiable && !ranged {
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		if ranged {
+			// A resume at or past the end of the file.
+			http.Error(w, "range not satisfiable", status)
+			return
+		}
 		// An empty file.
 		w.Header().Set("Content-Length", "0")
 		return
@@ -130,25 +142,36 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
 		w.WriteHeader(http.StatusPartialContent)
 	}
+	if r.Method == http.MethodHead {
+		return
+	}
 	if _, err := w.Write(first); err != nil {
 		return
 	}
 
-	// Start the pieces in order, each holding a slot until it is written to the client.
+	// Start the pieces in order. A piece first takes a place in this download's queue, then a
+	// slot for the fetch only. So a client that stops reading fills its own queue and holds no
+	// slot, and the other downloads on the VM go on.
 	pieces := make(chan chan piece, downloadSlots)
 	go func() {
 		defer close(pieces)
 		for from := start + int64(len(first)); from <= end; from += pieceSize {
+			c := make(chan piece, 1)
 			select {
-			case s.slots <- struct{}{}:
+			case pieces <- c:
 			case <-ctx.Done():
 				return
 			}
+			select {
+			case s.slots <- struct{}{}:
+			case <-ctx.Done():
+				c <- piece{err: ctx.Err()}
+				return
+			}
 			to := min(from+pieceSize-1, end)
-			c := make(chan piece, 1)
-			pieces <- c
 			go func() {
 				data, _, _, err := s.fetchPiece(ctx, storageURL, from, to)
+				<-s.slots
 				c <- piece{data, err}
 			}()
 		}
@@ -163,7 +186,6 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		t := time.Now()
 		p := <-c
 		onStorage += time.Since(t)
-		<-s.slots
 		if failed != nil {
 			continue
 		}
@@ -208,8 +230,10 @@ func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int
 			results <- result{data, total, status, err}
 		}()
 	}
+	began := time.Now()
 	try()
-	slow := time.NewTimer(s.slowAfter)
+	slowAfter := max(minSlowAfter, slowFactor*time.Duration(s.pieceTime.Load()))
+	slow := time.NewTimer(slowAfter)
 	defer slow.Stop()
 
 	for tries, running := 1, 1; ; {
@@ -217,6 +241,10 @@ func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int
 		case r := <-results:
 			running--
 			if r.err == nil || r.status == http.StatusRequestedRangeNotSatisfiable {
+				if r.err == nil && to-from+1 == pieceSize {
+					// A running average over the last few full pieces.
+					s.pieceTime.Store((7*s.pieceTime.Load() + int64(time.Since(began))) / 8)
+				}
 				return r.data, r.total, r.status, r.err
 			}
 			if ctx.Err() == nil && tries < pieceTries {
@@ -231,7 +259,7 @@ func (s *server) fetchPiece(ctx context.Context, storageURL string, from, to int
 				log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, tries+1)
 				try()
 				tries, running = tries+1, running+1
-				slow.Reset(s.slowAfter)
+				slow.Reset(slowAfter)
 			}
 		}
 	}

@@ -135,13 +135,18 @@ func TestReady(t *testing.T) {
 }
 
 func TestLocalCaller(t *testing.T) {
-	vm := netip.MustParseAddr("10.90.16.146")
-	local := []netip.Prefix{
-		netip.MustParsePrefix("127.0.0.1/8"),
-		netip.MustParsePrefix("10.90.16.146/20"), // the VM's network, shared with other VMs
-		netip.MustParsePrefix("172.17.0.1/16"),   // Docker's default network
-		netip.MustParsePrefix("172.18.0.1/16"),   // the network of a container job
-		netip.MustParsePrefix("fe80::1/64"),
+	addrs := func(list ...string) (out []netip.Addr) {
+		for _, a := range list {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out
+	}
+	// Every address of the VM. 10.90.16.146 and 2001:db8::5 are on the network card that other
+	// VMs share, so their networks are not in inside.
+	own := addrs("127.0.0.1", "10.90.16.146", "2001:db8::5", "172.17.0.1", "172.18.0.1")
+	inside := []netip.Prefix{
+		netip.MustParsePrefix("172.17.0.1/16"), // Docker's default network
+		netip.MustParsePrefix("172.18.0.1/16"), // the network of a container job
 	}
 	for caller, want := range map[string]bool{
 		"127.0.0.1":           true, // the job hook
@@ -151,19 +156,16 @@ func TestLocalCaller(t *testing.T) {
 		"172.17.0.2":          true,  // BuildKit's container
 		"172.18.0.3":          true,  // a step of a container job
 		"10.90.16.147":        false, // a neighbour VM
-		"10.90.25.130":        false,
+		"2001:db8::99":        false, // a neighbour on the VM's second address
+		"fe80::1%eth0":        false,
 		"8.8.8.8":             false,
 	} {
-		if got := localCaller(netip.MustParseAddr(caller), vm, local); got != want {
+		if got := localCaller(netip.MustParseAddr(caller), own, inside); got != want {
 			t.Errorf("localCaller(%s) = %v, want %v", caller, got, want)
 		}
 	}
-	if localCaller(netip.Addr{}, vm, local) {
+	if localCaller(netip.Addr{}, own, inside) {
 		t.Error("an unparsed caller address must be refused")
-	}
-	// The VM's own IP is not known: Docker's network cannot be told apart from the VM's, so both are refused.
-	if localCaller(netip.MustParseAddr("172.17.0.2"), netip.MustParseAddr("127.0.0.1"), local) {
-		t.Error("no network may pass when the VM's address is not known")
 	}
 }
 
@@ -273,5 +275,52 @@ func TestRestoreStalledPiece(t *testing.T) {
 	}
 	if n := requests.Load(); n != 7 {
 		t.Errorf("storage got %d requests, want 7: six pieces and one retry", n)
+	}
+}
+
+func TestRestoreHeadAndPastTheEnd(t *testing.T) {
+	file := randomBytes(3 * pieceSize)
+	base := startRestore(t, file)
+	_, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	url := res["signed_download_url"].(string)
+
+	// A HEAD gets the size and no body.
+	resp, err := http.Head(url)
+	if err != nil || resp.StatusCode != 200 || resp.ContentLength != int64(len(file)) {
+		t.Fatalf("HEAD: %v, %v", resp, err)
+	}
+	// A resume at the end of the file.
+	if resp, _ := get(t, url, "Range", fmt.Sprintf("bytes=%d-", len(file))); resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("resume past the end: status %d", resp.StatusCode)
+	}
+}
+
+func TestRestoreStuckClientDoesNotBlockOthers(t *testing.T) {
+	// More pieces than there are slots, so a download that held its slots would hold them all.
+	file := randomBytes(40 * pieceSize)
+	base := startRestore(t, file)
+	_, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	url := res["signed_download_url"].(string)
+
+	// A client that asks for the file and never reads it.
+	stuck, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stuck.Body.Close()
+	time.Sleep(500 * time.Millisecond)
+
+	done := make(chan []byte, 1)
+	go func() {
+		_, body := get(t, url)
+		done <- body
+	}()
+	select {
+	case body := <-done:
+		if !bytes.Equal(body, file) {
+			t.Fatalf("got %d bytes, want %d", len(body), len(file))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a second download did not finish while another client was stuck")
 	}
 }

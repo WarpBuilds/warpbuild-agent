@@ -37,6 +37,15 @@ func TestPatchRunner(t *testing.T) {
 			t.Fatalf("run %d: file not patched as expected", i)
 		}
 	}
+	// And back, also twice: a disk saved with the patch can boot with transparent cache off.
+	for i := 0; i < 2; i++ {
+		if err := UnpatchRunner(dir); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, stock) {
+			t.Fatalf("run %d: file not put back as expected", i)
+		}
+	}
 }
 
 func TestPatchRunnerLeavesRunnerStockOnError(t *testing.T) {

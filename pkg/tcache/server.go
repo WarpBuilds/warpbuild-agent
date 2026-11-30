@@ -14,11 +14,11 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
@@ -49,7 +49,7 @@ type server struct {
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // see downloadSlots
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
-	slowAfter time.Duration // see fetchPiece
+	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
 	// githubURL is GitHub's real results address for this job. The job hook sets it once.
 	githubURL atomic.Pointer[url.URL]
@@ -85,15 +85,28 @@ func VMAddress() string {
 func guard(next http.Handler) http.Handler {
 	vm, _ := netip.ParseAddr(VMAddress())
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var local []netip.Prefix
-		addrs, _ := net.InterfaceAddrs()
-		for _, a := range addrs {
-			if p, err := netip.ParsePrefix(a.String()); err == nil {
-				local = append(local, p)
+		// Read on every call: Docker adds its networks while the job runs.
+		var own []netip.Addr
+		var inside []netip.Prefix
+		ifaces, _ := net.Interfaces()
+		for _, iface := range ifaces {
+			var prefixes []netip.Prefix
+			outside := false
+			addrs, _ := iface.Addrs()
+			for _, a := range addrs {
+				if p, err := netip.ParsePrefix(a.String()); err == nil {
+					p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits())
+					own, prefixes = append(own, p.Addr()), append(prefixes, p)
+					outside = outside || p.Addr() == vm.Unmap()
+				}
+			}
+			// With no known VM address, the VM's network cannot be told apart from Docker's.
+			if !outside && vm.IsValid() && !vm.IsLoopback() {
+				inside = append(inside, prefixes...)
 			}
 		}
 		caller, _ := netip.ParseAddrPort(r.RemoteAddr)
-		if !localCaller(caller.Addr(), vm, local) {
+		if !localCaller(caller.Addr(), own, inside) {
 			log.Logger().Warnf("transparent cache: refused caller %s", r.RemoteAddr)
 			http.Error(w, "callers must be on this VM", http.StatusForbidden)
 			return
@@ -103,26 +116,16 @@ func guard(next http.Handler) http.Handler {
 }
 
 // localCaller reports whether caller is on this VM: loopback, one of the VM's own addresses, or
-// a network that lives on the VM, such as Docker's. The network of the VM's own IP holds other
-// VMs, so on that one only the VM itself passes. local is the VM's addresses with their networks.
-// When the VM's own IP is not known, no network passes: the two kinds cannot be told apart.
-func localCaller(caller, vm netip.Addr, local []netip.Prefix) bool {
-	caller, vm = caller.Unmap(), vm.Unmap()
-	if caller.IsLoopback() {
+// a network that lives on the VM, such as Docker's. own is every address of the VM. inside is
+// the networks of the interfaces that live on the VM. The interface with the VM's own IP is not
+// one of them, with any of its addresses: its networks hold other VMs.
+func localCaller(caller netip.Addr, own []netip.Addr, inside []netip.Prefix) bool {
+	caller = caller.Unmap()
+	if caller.IsLoopback() || slices.Contains(own, caller) {
 		return true
 	}
-	vmKnown := vm.IsValid() && !vm.IsLoopback()
-	for _, p := range local {
-		own := p.Addr().Unmap()
-		if caller == own {
-			return true
-		}
-		// Unmap can leave a prefix length that does not fit the address; Contains is then false.
-		if vmKnown && own != vm && netip.PrefixFrom(own, p.Bits()).Contains(caller) {
-			return true
-		}
-	}
-	return false
+	// A link-local caller carries a zone and a prefix never does, so it is refused.
+	return slices.ContainsFunc(inside, func(p netip.Prefix) bool { return p.Contains(caller) })
 }
 
 func newHandler(opts Options) http.Handler {
@@ -140,12 +143,8 @@ func newHandler(opts Options) http.Handler {
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
 	}
-	s.slowAfter = minSlowAfter
 	if opts.DownloadLimitMBPerSec > 0 {
 		s.limit = rate.NewLimiter(rate.Limit(opts.DownloadLimitMBPerSec)*1e6, limitChunk)
-		// With the limit, downloadSlots pieces share the speed. A piece is slow at twice its fair time.
-		fair := time.Duration(float64(downloadSlots*pieceSize) / (float64(opts.DownloadLimitMBPerSec) * 1e6) * float64(time.Second))
-		s.slowAfter = max(minSlowAfter, 2*fair)
 	}
 
 	mux := http.NewServeMux()
