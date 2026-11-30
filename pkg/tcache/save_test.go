@@ -252,3 +252,25 @@ func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
 			partSize, len(backend.committed), len(backend.parts[1]), len(backend.parts[2]))
 	}
 }
+
+// Two builds can export the same layer at once. The second save of a key is told it exists while
+// the first is running, and a finalize that comes twice is refused, not mixed up with another upload.
+func TestSaveSameKeyTwice(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+
+	status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != http.StatusConflict || res["code"] != "already_exists" {
+		t.Fatalf("second create while the first is running: status %d, %v", status, res)
+	}
+	// Another key is not affected.
+	if status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k2","version":"v1"}`); status != 200 || res["ok"] != true {
+		t.Fatalf("create of another key: status %d, %v", status, res)
+	}
+
+	data := randomBytes(1 << 20)
+	put(t, uploadURL, data)
+	finishSave(t, backend, base, "1048576", data)
+	if status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":1048576}`); status != http.StatusNotFound {
+		t.Fatalf("second finalize: status %d, %v", status, res)
+	}
+}

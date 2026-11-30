@@ -37,6 +37,8 @@ const (
 	// whole from having every piece fetched twice.
 	slowFactor   = 2
 	minSlowAfter = 1500 * time.Millisecond
+	// windowTime is how long the pieces in flight of one download may take to arrive together.
+	windowTime = 2 * time.Second
 )
 
 // getDownloadURL handles GetCacheEntryDownloadURL: look the key up at backend-cache and hand the
@@ -182,10 +184,25 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// Start the pieces in order. A piece first takes a place in this download's queue, then a
 	// slot for the fetch only. So a client that stops reading fills its own queue and holds no
 	// slot, and the other downloads on the VM go on.
+	//
+	// The pieces in flight share the link, so they all arrive at about the same time, and the
+	// client then waits for the next group. On a slow link a group of 16 takes longer than the 5
+	// seconds the cache step waits for data. So a download starts with a window of 2 pieces, and
+	// the window grows only as far as the measured speed fills it in windowTime.
+	window := 2
+	tokens := make(chan struct{}, downloadSlots)
+	for range window {
+		tokens <- struct{}{}
+	}
 	pieces := make(chan chan piece, downloadSlots)
 	go func() {
 		defer close(pieces)
 		for from := start + int64(len(first)); from <= end; from += pieceSize {
+			select {
+			case <-tokens:
+			case <-ctx.Done():
+				return
+			}
 			c := make(chan piece, 1)
 			select {
 			case pieces <- c:
@@ -211,6 +228,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// One of them is where a slow download loses its time.
 	began := time.Now()
 	var onStorage, onClient time.Duration
+	var written int64
 	var failed error
 	for c := range pieces {
 		t := time.Now()
@@ -228,6 +246,15 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		}
 		if failed != nil {
 			cancel()
+			continue
+		}
+		// Give the piece's place back, and one more when the download is fast enough for it.
+		written += int64(len(p.data))
+		tokens <- struct{}{}
+		perSecond := float64(written) / time.Since(began).Seconds()
+		if window < downloadSlots && float64(window*pieceSize) < perSecond*windowTime.Seconds() {
+			window++
+			tokens <- struct{}{}
 		}
 	}
 	log.Logger().Infof("transparent cache: download of %d bytes ended after %s: waited %s for storage, %s for the client",

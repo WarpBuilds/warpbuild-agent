@@ -68,6 +68,10 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 		off = "no job hook is configured"
 	case err != nil || !bytes.Contains(script, []byte(jobHookFunction)):
 		off = "the job hook script does not support it"
+	case tc.GitHubResultsURL == "":
+		// With a patched runner, the job gets GitHub's address from the job hook only. The hook
+		// reads it from the runner's log, and this is what it uses when the log does not have it.
+		off = "the backend sent no backup for GitHub's results address"
 	}
 	if off != "" {
 		if tc != nil {

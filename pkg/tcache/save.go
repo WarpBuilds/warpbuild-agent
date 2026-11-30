@@ -125,6 +125,14 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A finalize names its upload by key and version only, so one key can have one upload at a
+	// time. A second one, as from two Docker builds that export the same layer, is told the key
+	// exists: the first upload stores it.
+	if _, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
+		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
+		return
+	}
+
 	var res proxy.ReserveCacheResponse
 	err := s.callBackend(r.Context(), "/reserve", proxy.ReserveCacheRequest{
 		CacheKey:       req.Key,
@@ -150,8 +158,11 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	rand.Read(idBytes)
 	id := hex.EncodeToString(idBytes)
 
+	if _, running := s.entryIDs.LoadOrStore(entryKey(req.Key, req.Version), id); running {
+		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
+		return
+	}
 	s.entries.Store(id, &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, nextPart: 1})
-	s.entryIDs.Store(entryKey(req.Key, req.Version), id)
 
 	// The Azure SDK in both clients accepts this shape: an Azurite-style path and a sig.
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -314,7 +325,12 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		twirpError(w, http.StatusNotFound, "not_found", fmt.Errorf("no upload in progress for key %q", req.Key))
 		return
 	}
-	v, _ := s.entries.Load(id)
+	v, ok := s.entries.Load(id)
+	if !ok {
+		// A second finalize for an upload that the first one has just finished.
+		twirpError(w, http.StatusNotFound, "not_found", fmt.Errorf("no upload in progress for key %q", req.Key))
+		return
+	}
 	e := v.(*entry)
 
 	e.mu.Lock()
