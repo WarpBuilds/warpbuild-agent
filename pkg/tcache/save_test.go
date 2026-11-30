@@ -325,3 +325,49 @@ func TestSaveRefusesAnIncompleteUpload(t *testing.T) {
 	put(t, uploadURL, randomBytes(100))
 	refused(backend, base, `"999"`)
 }
+
+// An error says in the job log that the cache is WarpBuild's and what happened. BuildKit, which
+// fails the build on a failed cache save, is also told how to keep the build going. An upload
+// that can never work gets an answer the client does not try again.
+func TestSaveErrorsForTheJobLog(t *testing.T) {
+	_, base, uploadURL := startSave(t)
+
+	call := func(userAgent string) map[string]any {
+		req, _ := http.NewRequest(http.MethodPost, base+twirpPrefix+"FinalizeCacheEntryUpload", strings.NewReader(`{"key":"k1","version":"v1","size_bytes":1}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	if got := call("actions/cache-4.0.3"); got["msg"] != textIncomplete || got["message"] != textIncomplete {
+		t.Fatalf("actions/cache: %v", got)
+	}
+	if got := call("buildkit/v0.35"); got["message"] != textIncomplete+textBuildKit {
+		t.Fatalf("BuildKit: %v", got)
+	}
+
+	put := func(url string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPut, url, strings.NewReader("x"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(body))
+	}
+	tooFar := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", maxParts))
+	if status, body := put(uploadURL + "&comp=block&blockid=" + tooFar); status != http.StatusRequestEntityTooLarge || body != textTooLarge {
+		t.Fatalf("a part over the limit: %d %q", status, body)
+	}
+	unknown := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	if status, body := put(uploadURL + "&comp=block&blockid=" + unknown); status != http.StatusBadRequest || body != textUnsupported {
+		t.Fatalf("a block id of another client: %d %q", status, body)
+	}
+}

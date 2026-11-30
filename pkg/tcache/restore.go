@@ -49,7 +49,7 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 		RestoreKeys []string `json:"restore_keys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		twirpError(w, http.StatusBadRequest, "malformed", err)
+		twirpError(w, r, http.StatusBadRequest, "malformed", textUnreadable, err)
 		return
 	}
 
@@ -121,7 +121,9 @@ func (s *server) storageURL(ctx context.Context, l *storageLink) (string, error)
 func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	v, ok := s.downloads.Load(r.PathValue("id"))
 	if !ok {
-		http.Error(w, "unknown download", http.StatusNotFound)
+		// After a restart of the cache server its download addresses are gone. BuildKit asks for a
+		// new address on a 403, and on nothing else.
+		http.Error(w, "WarpBuild cache: this download address is no longer valid", http.StatusForbidden)
 		return
 	}
 	link := v.(*storageLink)
@@ -164,7 +166,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Logger().Errorf("transparent cache: download failed: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "WarpBuild cache: storage did not answer", http.StatusBadGateway)
 		return
 	}
 	if end < 0 || end >= total {

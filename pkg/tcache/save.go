@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -118,10 +119,42 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	json.NewEncoder(w).Encode(body)
 }
 
-func twirpError(w http.ResponseWriter, status int, code string, err error) {
+// Texts for the job log. They say that the cache is WarpBuild's and what happened, and leave the
+// answers of backend-cache and storage to the agent's own log.
+const (
+	textNotSaved    = "WarpBuild cache: could not save this entry. The cache service did not answer."
+	textNoStorage   = "WarpBuild cache: could not save this entry. This runner's cache storage is not supported."
+	textInterrupted = "WarpBuild cache: this upload was interrupted and was not saved."
+	textIncomplete  = "WarpBuild cache: this upload is not complete and was not saved."
+	textRefused     = "WarpBuild cache: storage refused this entry and it was not saved."
+	textTooLarge    = "WarpBuild cache: this entry is over the 10 GB limit and was not saved."
+	textUnsupported = "WarpBuild cache: this cache client is not supported, and the entry was not saved."
+	textUnreadable  = "WarpBuild cache: the request could not be read."
+	// BuildKit fails the whole build when a cache save fails, unless it is told not to.
+	textBuildKit = " To keep the build going when a cache save fails, add ignore-error=true to cache-to."
+)
+
+// twirpError answers a cache call with an error. text is for the job log, err for the agent's log.
+// The clients print "msg", and BuildKit prints "message".
+func twirpError(w http.ResponseWriter, r *http.Request, status int, code, text string, err error) {
 	log.Logger().Errorf("transparent cache: %s: %v", code, err)
-	writeJSON(w, status, map[string]string{"code": code, "msg": err.Error()})
+	if strings.Contains(r.UserAgent(), "buildkit") && code != "already_exists" {
+		text += textBuildKit
+	}
+	body := map[string]string{"code": code, "msg": text}
+	// BuildKit takes an already_exists answer by its code. It gets no message, as before.
+	if code != "already_exists" {
+		body["message"] = text
+	}
+	writeJSON(w, status, body)
 }
+
+var (
+	// errOverLimit is an upload that is larger than one entry may be.
+	errOverLimit = errors.New("over the limit")
+	// errUnsupported is an upload in a shape that only an unknown client sends.
+	errUnsupported = errors.New("not supported")
+)
 
 type twirpRequest struct {
 	Key     string `json:"key"`
@@ -136,7 +169,7 @@ type twirpRequest struct {
 func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	var req twirpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		twirpError(w, http.StatusBadRequest, "malformed", err)
+		twirpError(w, r, http.StatusBadRequest, "malformed", textUnreadable, err)
 		return
 	}
 
@@ -146,7 +179,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	if id, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
 		v, ok := s.entries.Load(id)
 		if ok && time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter {
-			twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
+			twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 			return
 		}
 		// The earlier upload was given up. Its parts are left to storage's own clean-up.
@@ -164,14 +197,14 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// A saved key must be already_exists, not ok:false: BuildKit loops on a refused save.
 		if strings.Contains(err.Error(), duplicateRequestCode) {
-			twirpError(w, http.StatusConflict, "already_exists", err)
+			twirpError(w, r, http.StatusConflict, "already_exists", "this key is already saved", err)
 			return
 		}
-		twirpError(w, http.StatusInternalServerError, "internal", err)
+		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
 		return
 	}
 	if res.S3 == nil || len(res.S3.PreSignedURLs) == 0 {
-		twirpError(w, http.StatusInternalServerError, "internal", fmt.Errorf("storage provider %q is not supported", res.Provider))
+		twirpError(w, r, http.StatusInternalServerError, "internal", textNoStorage, fmt.Errorf("storage provider %q is not supported", res.Provider))
 		return
 	}
 
@@ -180,7 +213,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	id := hex.EncodeToString(idBytes)
 
 	if _, running := s.entryIDs.LoadOrStore(entryKey(req.Key, req.Version), id); running {
-		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
+		twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 		return
 	}
 	e := &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1}
@@ -200,7 +233,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	v, ok := s.entries.Load(id)
 	if !ok {
-		http.Error(w, "unknown upload", http.StatusNotFound)
+		http.Error(w, textInterrupted, http.StatusNotFound)
 		return
 	}
 	e := v.(*entry)
@@ -232,7 +265,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 			// BuildKit: index is big-endian at bytes 16-19.
 			err = s.addBlock(r.Context(), e, int(binary.BigEndian.Uint32(blockID[16:20])), r.Body)
 		default:
-			err = fmt.Errorf("unknown block id of %d bytes", len(blockID))
+			err = fmt.Errorf("%w: block id of %d bytes", errUnsupported, len(blockID))
 		}
 	case "":
 		// The whole file in one PUT.
@@ -242,11 +275,19 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 			e.mu.Unlock()
 		}
 	default:
-		err = fmt.Errorf("unsupported comp=%s", q.Get("comp"))
+		err = fmt.Errorf("%w: comp=%s", errUnsupported, q.Get("comp"))
 	}
 	if err != nil {
 		log.Logger().Errorf("transparent cache: upload failed: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		// The client tries a 500 again, many times. An upload that can never work must not get one.
+		switch {
+		case errors.Is(err, errOverLimit):
+			http.Error(w, textTooLarge, http.StatusRequestEntityTooLarge)
+		case errors.Is(err, errUnsupported):
+			http.Error(w, textUnsupported, http.StatusBadRequest)
+		default:
+			http.Error(w, textRefused, http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -269,7 +310,7 @@ func (s *server) putPart(ctx context.Context, e *entry, part int, body io.Reader
 
 func (s *server) sendPart(ctx context.Context, e *entry, part int, body io.Reader, size int64) (string, error) {
 	if part < 1 || part > len(e.upload.PreSignedURLs) {
-		return "", fmt.Errorf("part %d is over the limit of %d parts", part, len(e.upload.PreSignedURLs))
+		return "", fmt.Errorf("%w: part %d of %d", errOverLimit, part, len(e.upload.PreSignedURLs))
 	}
 	if size == 0 {
 		body = http.NoBody
@@ -298,7 +339,7 @@ func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Read
 	defer e.mu.Unlock()
 
 	if index > e.nextBlock {
-		return fmt.Errorf("block %d came before block %d", index, e.nextBlock)
+		return fmt.Errorf("%w: block %d came before block %d", errUnsupported, index, e.nextBlock)
 	}
 	if index == e.nextBlock {
 		before := e.buf.Len()
@@ -349,18 +390,18 @@ func (s *server) flush(ctx context.Context, e *entry, n int) error {
 func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	var req twirpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		twirpError(w, http.StatusBadRequest, "malformed", err)
+		twirpError(w, r, http.StatusBadRequest, "malformed", textUnreadable, err)
 		return
 	}
 	id, ok := s.entryIDs.Load(entryKey(req.Key, req.Version))
 	if !ok {
-		twirpError(w, http.StatusNotFound, "not_found", fmt.Errorf("no upload in progress for key %q", req.Key))
+		twirpError(w, r, http.StatusNotFound, "not_found", textInterrupted, fmt.Errorf("no upload in progress for key %q", req.Key))
 		return
 	}
 	v, ok := s.entries.Load(id)
 	if !ok {
 		// A second finalize for an upload that the first one has just finished.
-		twirpError(w, http.StatusNotFound, "not_found", fmt.Errorf("no upload in progress for key %q", req.Key))
+		twirpError(w, r, http.StatusNotFound, "not_found", textInterrupted, fmt.Errorf("no upload in progress for key %q", req.Key))
 		return
 	}
 	e := v.(*entry)
@@ -372,7 +413,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	// this key that was given up. Nothing is committed, or even flushed, before this upload's own
 	// client has said that every block is sent.
 	if !e.complete {
-		twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q is not complete", req.Key))
+		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q is not complete", req.Key))
 		return
 	}
 
@@ -381,7 +422,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		err = s.flush(r.Context(), e, e.buf.Len())
 	}
 	if err != nil {
-		twirpError(w, http.StatusInternalServerError, "internal", err)
+		twirpError(w, r, http.StatusInternalServerError, "internal", textRefused, err)
 		return
 	}
 
@@ -392,7 +433,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	for n := 1; n <= len(e.parts); n++ {
 		etag, ok := e.parts[n]
 		if !ok {
-			twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
+			twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
 			return
 		}
 		partNumber := int32(n)
@@ -400,7 +441,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		stored += e.sizes[n]
 	}
 	if want := strings.Trim(string(req.SizeBytes), `"`); want != "" && want != "null" && want != strconv.FormatInt(stored, 10) {
-		twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, stored, want))
+		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, stored, want))
 		return
 	}
 
@@ -413,7 +454,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		Parts:        parts,
 		VCSType:      "github",
 	}, &res); err != nil {
-		twirpError(w, http.StatusInternalServerError, "internal", err)
+		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
 		return
 	}
 
