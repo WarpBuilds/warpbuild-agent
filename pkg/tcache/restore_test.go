@@ -439,3 +439,49 @@ func TestForwardOnly(t *testing.T) {
 		}
 	}
 }
+
+// Another job can save the same key while this one downloads it, which replaces the file in
+// storage. The download must then stop short: the start of one file and the rest of another must
+// never reach the client as a complete file.
+func TestRestoreStopsWhenTheFileIsReplaced(t *testing.T) {
+	first, second := randomBytes(40<<20), randomBytes(40<<20)
+	var requests atomic.Int64
+
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			Provider:   proxy.ProviderR2,
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		// The file is replaced right after its first piece is read.
+		file, etag := first, `"first"`
+		if requests.Add(1) > 1 {
+			file, etag = second, `"second"`
+		}
+		w.Header().Set("ETag", etag)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token"}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	resp, err := http.Get(res["signed_download_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err == nil && len(body) == len(first) {
+		t.Fatalf("the client got a complete file made of two files")
+	}
+	if !bytes.HasPrefix(first, body) {
+		t.Fatalf("the client got bytes of the second file")
+	}
+}

@@ -92,6 +92,10 @@ type storageLink struct {
 	lookup proxy.GetCacheRequest
 	url    string
 	issued time.Time
+	// etag is the version of the file that the first piece came from. Every later piece must be
+	// of the same version: a save of the same key by another job replaces the file in storage, and
+	// pieces of two files must never be stitched into one download.
+	etag string
 }
 
 // storageURL returns a signed address that is young enough to use.
@@ -332,12 +336,28 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 		return nil, 0, 0, redact.URLError(err)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to))
+	link.mu.Lock()
+	etag := link.etag
+	link.mu.Unlock()
+	if etag != "" {
+		req.Header.Set("If-Match", etag)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, 0, 0, redact.URLError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return nil, 0, resp.StatusCode, fmt.Errorf("the file in storage was replaced while it was being downloaded")
+	}
+	if etag == "" && resp.StatusCode == http.StatusPartialContent {
+		link.mu.Lock()
+		if link.etag == "" {
+			link.etag = resp.Header.Get("ETag")
+		}
+		link.mu.Unlock()
+	}
 	if resp.StatusCode == http.StatusOK && resp.ContentLength == 0 {
 		// An empty file: some storage answers a Range on it with 200, some with 416.
 		return nil, 0, resp.StatusCode, nil
