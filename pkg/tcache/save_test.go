@@ -293,3 +293,35 @@ func TestSaveAfterAGivenUpUpload(t *testing.T) {
 	put(t, res["signed_upload_url"].(string), data)
 	finishSave(t, backend, base, "1048576", data)
 }
+
+// Only a whole file is committed: a finalize before the client's block list, with a part missing,
+// or with a size that differs from what was stored, is refused and nothing is saved.
+func TestSaveRefusesAnIncompleteUpload(t *testing.T) {
+	blockURL := func(uploadURL string, i int) string {
+		return uploadURL + "&comp=block&blockid=" + base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+	}
+	refused := func(backend *fakeBackend, base, sizeBytes string) {
+		t.Helper()
+		status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":`+sizeBytes+`}`)
+		if status != http.StatusPreconditionFailed || res["code"] != "failed_precondition" || backend.saved {
+			t.Fatalf("finalize: status %d, %v, saved %v", status, res, backend.saved)
+		}
+	}
+
+	// No block list yet: this is how the finalize of a given-up upload meets a newer one.
+	backend, base, uploadURL := startSave(t)
+	put(t, blockURL(uploadURL, 0), randomBytes(100))
+	refused(backend, base, "100")
+
+	// Block 1 of 3 never arrived.
+	backend, base, uploadURL = startSave(t)
+	put(t, blockURL(uploadURL, 0), randomBytes(100))
+	put(t, blockURL(uploadURL, 2), randomBytes(100))
+	put(t, uploadURL+"&comp=blocklist", nil)
+	refused(backend, base, "300")
+
+	// Fewer bytes than the client says.
+	backend, base, uploadURL = startSave(t)
+	put(t, uploadURL, randomBytes(100))
+	refused(backend, base, `"999"`)
+}

@@ -45,6 +45,10 @@ type entry struct {
 
 	mu    sync.Mutex
 	parts map[int]string // part number -> ETag
+	sizes map[int]int64  // part number -> bytes stored
+	// complete is set when the client says every block is sent: its block list, or the one PUT
+	// of a small file. Only then may a finalize commit the upload.
+	complete bool
 
 	// BuildKit sends 1 MiB blocks one after another. Storage needs parts of at least 5 MiB, so
 	// they are collected here and sent as one part when partSize is reached.
@@ -122,6 +126,9 @@ func twirpError(w http.ResponseWriter, status int, code string, err error) {
 type twirpRequest struct {
 	Key     string `json:"key"`
 	Version string `json:"version"`
+	// SizeBytes is the size of the whole file, sent with a finalize: a number from BuildKit, a
+	// string from actions/cache.
+	SizeBytes json.RawMessage `json:"size_bytes"`
 }
 
 // createEntry handles CreateCacheEntry: reserve the upload at backend-cache and hand the client
@@ -176,7 +183,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		twirpError(w, http.StatusConflict, "already_exists", fmt.Errorf("an upload for key %q is already running", req.Key))
 		return
 	}
-	e := &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, nextPart: 1}
+	e := &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1}
 	e.active.Store(time.Now().UnixNano())
 	s.entries.Store(id, e)
 
@@ -204,7 +211,10 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	switch q.Get("comp") {
 	case "blocklist":
-		// Nothing to do: the parts are committed in FinalizeCacheEntryUpload.
+		// The parts are committed in FinalizeCacheEntryUpload.
+		e.mu.Lock()
+		e.complete = true
+		e.mu.Unlock()
 	case "block":
 		// A "+" in the block id arrives as a space when the client does not escape it.
 		var blockID []byte
@@ -226,7 +236,11 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	case "":
 		// The whole file in one PUT.
-		err = s.putPart(r.Context(), e, 1, r.Body, r.ContentLength)
+		if err = s.putPart(r.Context(), e, 1, r.Body, r.ContentLength); err == nil {
+			e.mu.Lock()
+			e.complete = true
+			e.mu.Unlock()
+		}
 	default:
 		err = fmt.Errorf("unsupported comp=%s", q.Get("comp"))
 	}
@@ -248,7 +262,7 @@ func (s *server) putPart(ctx context.Context, e *entry, part int, body io.Reader
 		return err
 	}
 	e.mu.Lock()
-	e.parts[part] = etag
+	e.parts[part], e.sizes[part] = etag, size
 	e.mu.Unlock()
 	return nil
 }
@@ -325,7 +339,7 @@ func (s *server) flush(ctx context.Context, e *entry, n int) error {
 	if err != nil {
 		return err
 	}
-	e.parts[e.nextPart] = etag
+	e.parts[e.nextPart], e.sizes[e.nextPart] = etag, int64(n)
 	e.nextPart++
 	e.buf.Next(n)
 	return nil
@@ -354,6 +368,14 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// A finalize names its upload by key only, so it can be the finalize of an earlier upload of
+	// this key that was given up. Nothing is committed, or even flushed, before this upload's own
+	// client has said that every block is sent.
+	if !e.complete {
+		twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q is not complete", req.Key))
+		return
+	}
+
 	err := s.flushFullParts(r.Context(), e)
 	if err == nil && e.buf.Len() > 0 {
 		err = s.flush(r.Context(), e, e.buf.Len())
@@ -363,12 +385,23 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Commit only a whole file: parts 1 to n with none missing, and as many bytes as the client
+	// says the file has. A file that is cut short must never become a cache entry.
 	var parts []proxy.S3CompletedPart
-	for n := 1; n <= maxParts; n++ {
-		if etag, ok := e.parts[n]; ok {
-			partNumber := int32(n)
-			parts = append(parts, proxy.S3CompletedPart{ETag: &etag, PartNumber: &partNumber})
+	var stored int64
+	for n := 1; n <= len(e.parts); n++ {
+		etag, ok := e.parts[n]
+		if !ok {
+			twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
+			return
 		}
+		partNumber := int32(n)
+		parts = append(parts, proxy.S3CompletedPart{ETag: &etag, PartNumber: &partNumber})
+		stored += e.sizes[n]
+	}
+	if want := strings.Trim(string(req.SizeBytes), `"`); want != "" && want != "null" && want != strconv.FormatInt(stored, 10) {
+		twirpError(w, http.StatusPreconditionFailed, "failed_precondition", fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, stored, want))
+		return
 	}
 
 	var res proxy.CommitCacheResponse
