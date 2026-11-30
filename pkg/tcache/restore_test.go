@@ -120,7 +120,7 @@ func TestRestoreEmptyFile(t *testing.T) {
 
 func TestReady(t *testing.T) {
 	base := startRestore(t, nil)
-	resp, err := http.Post(base+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	resp, err := http.Post(base+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("ready with backend up: %v, %v", resp, err)
 	}
@@ -133,7 +133,7 @@ func TestReady(t *testing.T) {
 	defer unknown.Close()
 	srvUnknown := httptest.NewServer(newHandler(Options{CacheBackendHost: unknown.URL, AuthToken: "token"}))
 	defer srvUnknown.Close()
-	resp, err = http.Post(srvUnknown.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	resp, err = http.Post(srvUnknown.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
 	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("ready with a backend that does not know the runner: %v, %v", resp, err)
 	}
@@ -141,7 +141,7 @@ func TestReady(t *testing.T) {
 	// A backend that cannot be reached means not ready.
 	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: "http://127.0.0.1:1", AuthToken: "token"}))
 	defer srv.Close()
-	resp, err = http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	resp, err = http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
 	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("ready with backend down: %v, %v", resp, err)
 	}
@@ -213,14 +213,12 @@ func TestRestoreDownloadLimit(t *testing.T) {
 }
 
 func TestForward(t *testing.T) {
-	github := func(name string) *httptest.Server {
-		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, name+" "+r.URL.Path)
-		}))
-		t.Cleanup(s.Close)
-		return s
-	}
-	backup, real := github("backup"), github("real")
+	// One server stands in for GitHub. The backup address and the one the job hook gives differ
+	// in their path only, as both must be on GitHub's own host.
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.URL.Path)
+	}))
+	defer github.Close()
 	call := "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact"
 
 	// No address at all: the call cannot be forwarded.
@@ -236,14 +234,34 @@ func TestForward(t *testing.T) {
 		fmt.Fprint(w, `{"sub_code":"NFE_001","message":"cache miss"}`)
 	}))
 	defer backend.Close()
-	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, GitHubResultsURL: backup.URL + "/"}))
+	handler := newHandler(Options{CacheBackendHost: backend.URL, GitHubResultsURL: github.URL + "/backup/"})
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
-	if _, body := get(t, srv.URL+call); string(body) != "backup "+call {
+	if _, body := get(t, srv.URL+call); string(body) != "/backup"+call {
 		t.Fatalf("before ready: %q", body)
 	}
+
+	// The address decides where the job's GitHub token goes. An address that is not GitHub's is
+	// refused, and so is a caller that is not on the VM itself, such as a container.
+	for _, address := range []string{"https://attacker.example/", "http://169.254.169.254/", "https://***-receiver.actions.githubusercontent.com/"} {
+		if resp, _ := http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader(address)); resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("ready with %s: status %d", address, resp.StatusCode)
+		}
+	}
+	fromContainer := httptest.NewRequest(http.MethodPost, "/_warpbuild/ready", strings.NewReader(github.URL+"/real/"))
+	fromContainer.RemoteAddr = "172.17.0.2:40000"
+	refused := httptest.NewRecorder()
+	handler.ServeHTTP(refused, fromContainer)
+	if refused.Code != http.StatusForbidden {
+		t.Fatalf("ready from a container: status %d", refused.Code)
+	}
+	if _, body := get(t, srv.URL+call); string(body) != "/backup"+call {
+		t.Fatalf("after refused ready calls: %q", body)
+	}
+
 	// After the job hook has called: the address it gave.
-	http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader(real.URL+"/"))
-	if _, body := get(t, srv.URL+call); string(body) != "real "+call {
+	http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader(github.URL+"/real/"))
+	if _, body := get(t, srv.URL+call); string(body) != "/real"+call {
 		t.Fatalf("after ready: %q", body)
 	}
 
@@ -255,7 +273,7 @@ func TestForward(t *testing.T) {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if string(body) != "real "+twirpPrefix+method {
+		if string(body) != "/real"+twirpPrefix+method {
 			t.Fatalf("%s as protobuf: %q", method, body)
 		}
 	}
@@ -402,7 +420,7 @@ func TestForwardOnly(t *testing.T) {
 	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: "http://127.0.0.1:1", GitHubResultsURL: github.URL + "/", ForwardOnly: true}))
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results.example/"))
+	resp, err := http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
 	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("ready in forward-only mode: %v, %v", resp, err)
 	}

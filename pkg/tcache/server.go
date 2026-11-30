@@ -204,13 +204,20 @@ func Start(ctx context.Context, opts Options) error {
 // ready is called by the job hook with GitHub's results address as the body. It answers 200 only
 // when backend-cache can be reached with this runner's token, so the hook can fall back to GitHub.
 func (s *server) ready(w http.ResponseWriter, r *http.Request) {
+	// Every other call of the job is forwarded to the address given here, with the job's GitHub
+	// token. So only the job hook may give it: it runs on the VM itself and calls over loopback. A
+	// container on the VM is refused, and the address must be GitHub's own.
+	if caller, err := netip.ParseAddrPort(r.RemoteAddr); err != nil || !caller.Addr().Unmap().IsLoopback() {
+		http.Error(w, "only the job hook on this VM may call this", http.StatusForbidden)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	u, err := url.Parse(strings.TrimSpace(string(body)))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || !s.githubAddress(u) {
 		http.Error(w, "body must be GitHub's results URL", http.StatusBadRequest)
 		return
 	}
@@ -230,6 +237,19 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	// The first caller wins: the hook runs before any step of the job.
 	s.githubURL.CompareAndSwap(nil, u)
 	fmt.Fprintln(w, "ok")
+}
+
+// githubHostSuffix ends the host name of GitHub's results service, for every account.
+const githubHostSuffix = ".actions.githubusercontent.com"
+
+// githubAddress says if u is GitHub's results address: a host of GitHub's results service, or the
+// address the backend sent as the backup.
+func (s *server) githubAddress(u *url.URL) bool {
+	if s.backupURL != nil && u.Scheme == s.backupURL.Scheme && u.Host == s.backupURL.Host {
+		return true
+	}
+	// A secret of the job that is a piece of the address is masked in the runner's log, as "***".
+	return u.Scheme == "https" && strings.HasSuffix(u.Hostname(), githubHostSuffix) && !strings.Contains(u.Host, "*")
 }
 
 // forward sends every call that is not a cache call to GitHub unchanged, with the caller's headers.

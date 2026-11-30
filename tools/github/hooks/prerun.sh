@@ -187,6 +187,8 @@ transparent_cache_setup() {
         [ -n "$github_url" ] && break
         sleep 0.5
     done
+    # A secret of the job that is a piece of the address is masked in the log, as "***".
+    case "$github_url" in *\**) github_url="" ;; esac
     [ -n "$github_url" ] || github_url=$(sed -n 's/^github_results_url=//p' "$marker")
     if [ -z "$github_url" ]; then
         echo "::warning::WarpBuild cache: could not find GitHub's results address. Cache and artifact steps may fail."
