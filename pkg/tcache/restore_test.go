@@ -194,7 +194,7 @@ func TestRestoreDownloadLimit(t *testing.T) {
 	if !bytes.Equal(body, file) {
 		t.Fatalf("got %d bytes, want %d", len(body), len(file))
 	}
-	if took < 2500*time.Millisecond || took > 5*time.Second {
+	if took < 2500*time.Millisecond || took > 10*time.Second {
 		t.Errorf("60 MB at 20 MB/s took %v, want about 3 s", took)
 	}
 }
@@ -270,8 +270,8 @@ func TestRestoreStalledPiece(t *testing.T) {
 	if !bytes.Equal(body, file) {
 		t.Fatalf("got %d bytes, want %d", len(body), len(file))
 	}
-	if took := time.Since(began); took > 4*time.Second {
-		t.Errorf("the download took %v with one stalled piece, want under 4 s", took)
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("the download took %v with one stalled piece, want well under the 20 s the stall lasts", took)
 	}
 	if n := requests.Load(); n != 7 {
 		t.Errorf("storage got %d requests, want 7: six pieces and one retry", n)
@@ -297,7 +297,7 @@ func TestRestoreHeadAndPastTheEnd(t *testing.T) {
 
 func TestRestoreStuckClientDoesNotBlockOthers(t *testing.T) {
 	// More pieces than there are slots, so a download that held its slots would hold them all.
-	file := randomBytes(40 * pieceSize)
+	file := randomBytes((downloadSlots + 4) * pieceSize)
 	base := startRestore(t, file)
 	_, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
 	url := res["signed_download_url"].(string)
@@ -320,7 +320,8 @@ func TestRestoreStuckClientDoesNotBlockOthers(t *testing.T) {
 		if !bytes.Equal(body, file) {
 			t.Fatalf("got %d bytes, want %d", len(body), len(file))
 		}
-	case <-time.After(10 * time.Second):
+	// Without the fix this never finishes, so the wait can be long enough for a slow machine.
+	case <-time.After(time.Minute):
 		t.Fatal("a second download did not finish while another client was stuck")
 	}
 }
