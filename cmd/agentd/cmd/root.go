@@ -24,9 +24,14 @@ type flagsStruct struct {
 
 var flags flagsStruct
 
+// Version is set from goreleaser. "warpbuild-agentd --version" prints it: a VM's start-up script
+// reads it to see if the agent on a snapshot image or a saved disk is older than the released one.
+var Version = "dev"
+
 var rootCmd = &cobra.Command{
-	Use:   "agentd",
-	Short: "Manages runner lifecycle",
+	Use:     "agentd",
+	Version: Version,
+	Short:   "Manages runner lifecycle",
 	Long: `Manages runner lifecycle and synchronizes runner state with the WarpBuild.
 	This is run as a daemon on the runner host.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
