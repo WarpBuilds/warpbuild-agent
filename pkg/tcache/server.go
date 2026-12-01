@@ -234,7 +234,7 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	// A lookup for a key that does not exist: a miss means backend-cache is up and knows this runner.
 	var res proxy.GetCacheResponse
 	trace := &readyTrace{start: time.Now()}
-	err = s.callBackend(trace.context(r.Context()), "/get", proxy.GetCacheRequest{CacheKey: "warpbuild-ready-check", CacheVersion: "0"}, &res)
+	err = s.callBackend(context.WithValue(trace.context(r.Context()), readyCheckKey{}, true), "/get", proxy.GetCacheRequest{CacheKey: "warpbuild-ready-check", CacheVersion: "0"}, &res)
 	log.Logger().Infof("transparent cache: ready check %s", trace)
 	var backendErr *backendError
 	// Only a cache miss counts. Any other answer, such as a runner that backend-cache does not

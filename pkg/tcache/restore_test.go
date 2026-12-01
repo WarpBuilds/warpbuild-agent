@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,6 +145,45 @@ func TestReady(t *testing.T) {
 	resp, err = http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
 	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("ready with backend down: %v, %v", resp, err)
+	}
+}
+
+// Every call to backend-cache says it comes from this cache server, and the ready check's lookup
+// says it is one, so dashboards can count it apart from cache misses.
+func TestBackendCallsSayTheyComeFromTheCacheServer(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]string{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen[string(body)] = r.Header.Get(clientHeader)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintf(w, `{"code":%q,"message":"Cache miss"}`, cacheMissCode)
+	}))
+	defer backend.Close()
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token"}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("ready: %v, %v", resp, err)
+	}
+	twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"deps","version":"v1"}`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	for body, header := range seen {
+		want := "1"
+		if strings.Contains(body, "warpbuild-ready-check") {
+			want = "ready-check"
+		}
+		if header != want {
+			t.Errorf("call %s: %s = %q, want %q", body, clientHeader, header, want)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("backend saw %d calls, want 2: %v", len(seen), seen)
 	}
 }
 
