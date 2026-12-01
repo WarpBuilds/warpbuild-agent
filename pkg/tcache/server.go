@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
@@ -232,7 +233,9 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	}
 	// A lookup for a key that does not exist: a miss means backend-cache is up and knows this runner.
 	var res proxy.GetCacheResponse
-	err = s.callBackend(r.Context(), "/get", proxy.GetCacheRequest{CacheKey: "warpbuild-ready-check", CacheVersion: "0"}, &res)
+	trace := &readyTrace{start: time.Now()}
+	err = s.callBackend(trace.context(r.Context()), "/get", proxy.GetCacheRequest{CacheKey: "warpbuild-ready-check", CacheVersion: "0"}, &res)
+	log.Logger().Infof("transparent cache: ready check %s", trace)
 	var backendErr *backendError
 	// Only a cache miss counts. Any other answer, such as a runner that backend-cache does not
 	// know, would make every cache step of the job fail quietly.
@@ -246,6 +249,44 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	// The first caller wins: the hook runs before any step of the job.
 	s.githubURL.CompareAndSwap(nil, u)
 	fmt.Fprintln(w, "ok")
+}
+
+// readyTrace notes how long after the start of the ready check's call to backend-cache each step
+// ended, so a slow check shows where its time went. Zero means the step did not happen.
+type readyTrace struct {
+	mu                           sync.Mutex
+	start                        time.Time
+	dns, connect, tls, firstByte time.Duration
+	reused                       bool
+}
+
+func (t *readyTrace) context(ctx context.Context) context.Context {
+	// The steps can end on other goroutines, also after the call has given up.
+	since := func(d *time.Duration) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		*d = time.Since(t.start)
+	}
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		DNSDone:              func(httptrace.DNSDoneInfo) { since(&t.dns) },
+		ConnectDone:          func(string, string, error) { since(&t.connect) },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { since(&t.tls) },
+		GotConn:              func(info httptrace.GotConnInfo) { t.mu.Lock(); t.reused = info.Reused; t.mu.Unlock() },
+		GotFirstResponseByte: func() { since(&t.firstByte) },
+	})
+}
+
+func (t *readyTrace) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	at := func(d time.Duration) string {
+		if d == 0 {
+			return "-"
+		}
+		return d.Round(time.Millisecond).String()
+	}
+	return fmt.Sprintf("took %s: dns done at %s, connected at %s, tls done at %s, first byte at %s, reused connection %t",
+		at(time.Since(t.start)), at(t.dns), at(t.connect), at(t.tls), at(t.firstByte), t.reused)
 }
 
 // githubHostSuffix ends the host name of GitHub's results service, for every account.
