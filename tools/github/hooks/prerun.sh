@@ -201,8 +201,11 @@ transparent_cache_setup() {
 
     # ACTIONS_CACHE_URL is the address of GitHub's old cache service, which is gone. The setup-*
     # actions still skip caching when it is not set, so it gets the same address.
+    # A VM that has just booted can be slow to make its first connection, so a failed check gets
+    # one more try.
     local url
-    if curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
+    if curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1 \
+        || curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
         url="http://$address:$port/"
         echo "WarpBuild cache is on for this job."
     else
