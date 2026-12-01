@@ -32,6 +32,8 @@ const (
 	partSize = 64 << 20
 	// backendTimeout is the longest one call to backend-cache may take.
 	backendTimeout = 30 * time.Second
+	// saveTries is how many times a save asks backend-cache before it gives up.
+	saveTries = 3
 
 	// backend-cache's code for "cache entry already exists".
 	duplicateRequestCode = "FVE_002"
@@ -39,10 +41,17 @@ const (
 	cacheMissCode = "NFE_001"
 )
 
+// saveRetryWait is the wait before the second try of a save's call to backend-cache. Each try
+// after it waits longer.
+var saveRetryWait = time.Second
+
 // entry is one save in progress. It lives in memory from CreateCacheEntry to FinalizeCacheEntryUpload.
 type entry struct {
 	key, version string
 	upload       *proxy.S3ReserveCacheResponse
+	// docker is a save from BuildKit. dropped is why a Docker save was given up, "" while it goes on.
+	docker  bool
+	dropped string
 
 	mu    sync.Mutex
 	parts map[int]string // part number -> ETag
@@ -113,6 +122,25 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	return json.Unmarshal(data, out)
 }
 
+// callBackendForSave calls backend-cache and tries again after an error that may pass: no answer,
+// or a failure on backend-cache's side. Lookups do not try again, so a job never waits for them.
+func (s *server) callBackendForSave(ctx context.Context, path string, in, out any) error {
+	var err error
+	for try := 1; ; try++ {
+		err = s.callBackend(ctx, path, in, out)
+		var backendErr *backendError
+		if err == nil || try == saveTries || ctx.Err() != nil || (errors.As(err, &backendErr) && backendErr.status < 500) {
+			return err
+		}
+		log.Logger().Warnf("transparent cache: backend-cache %s failed, try %d: %v", path, try, err)
+		select {
+		case <-time.After(time.Duration(try) * saveRetryWait):
+		case <-ctx.Done():
+			return err
+		}
+	}
+}
+
 // backendError is a reply from backend-cache with a failure status.
 type backendError struct {
 	path   string
@@ -160,6 +188,69 @@ func twirpError(w http.ResponseWriter, r *http.Request, status int, code, text s
 	writeJSON(w, status, body)
 }
 
+// isDocker says if a call comes from BuildKit. BuildKit fails the whole build when a cache save
+// fails, so a Docker save that cannot be stored is answered as done, and noted. See drops.
+func isDocker(r *http.Request) bool { return strings.Contains(r.UserAgent(), "buildkit") }
+
+// dockerUploadPrefix starts the upload id of a Docker save. A server that was started again in the
+// middle of the save does not know the upload, and still knows from the id that it is Docker's.
+// Other ids are hex, so they never start with it.
+const dockerUploadPrefix = "docker"
+
+func newUploadID(docker bool) string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	if docker {
+		return dockerUploadPrefix + hex.EncodeToString(b)
+	}
+	return hex.EncodeToString(b)
+}
+
+// dropLocked gives up a Docker save: it takes no more data and its finalize answers done. The
+// caller holds e.mu.
+func (s *server) dropLocked(e *entry, reason string, err error) {
+	if e.dropped != "" {
+		return
+	}
+	e.dropped = reason
+	e.buf = bytes.Buffer{}
+	s.drops.note(e.key, reason, err)
+}
+
+// startDropped answers a Docker save that cannot be stored as if it could. Its data is taken and
+// thrown away, and its finalize answers done.
+func (s *server) startDropped(w http.ResponseWriter, r *http.Request, req twirpRequest, reason string, err error) {
+	s.drops.note(req.Key, reason, err)
+	id := newUploadID(true)
+	e := &entry{key: req.Key, version: req.Version, docker: true, dropped: reason}
+	e.active.Store(time.Now().UnixNano())
+	s.entries.Store(id, e)
+	s.entryIDs.Store(entryKey(req.Key, req.Version), id)
+	writeUploadAddress(w, r, id)
+}
+
+// writeUploadAddress hands the client an upload address on this server. The Azure SDK in both
+// clients accepts this shape: an Azurite-style path and a sig.
+func writeUploadAddress(w http.ResponseWriter, r *http.Request, id string) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"signed_upload_url": "http://" + r.Host + "/devstoreaccount1/upload/" + id + "?sig=" + id,
+		"message":           "",
+	})
+}
+
+// dropReason is the reason for the job log for an upload that failed with err.
+func dropReason(err error) string {
+	switch {
+	case errors.Is(err, errOverLimit):
+		return dropTooLarge
+	case errors.Is(err, errUnsupported):
+		return dropUnsupported
+	default:
+		return dropRefused
+	}
+}
+
 var (
 	// errOverLimit is an upload that is larger than one entry may be.
 	errOverLimit = errors.New("over the limit")
@@ -181,6 +272,13 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	var req twirpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		twirpError(w, r, http.StatusBadRequest, "malformed", textUnreadable, err)
+		return
+	}
+	docker := isDocker(r)
+	// The cache index of a Docker build lists its layers. With a layer missing, the next build
+	// that reads the index fails, so the index is not saved once a layer was given up.
+	if docker && strings.HasPrefix(req.Key, "index-") && s.drops.any.Load() {
+		s.startDropped(w, r, req, dropEarlier, errors.New("a layer of this job was not saved"))
 		return
 	}
 
@@ -208,7 +306,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	})
 
 	var res proxy.ReserveCacheResponse
-	err := s.callBackend(r.Context(), "/reserve", proxy.ReserveCacheRequest{
+	err := s.callBackendForSave(r.Context(), "/reserve", proxy.ReserveCacheRequest{
 		CacheKey:       req.Key,
 		CacheVersion:   req.Version,
 		NumberOfChunks: maxParts,
@@ -220,32 +318,33 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 			twirpError(w, r, http.StatusConflict, "already_exists", "this key is already saved", err)
 			return
 		}
+		if docker {
+			s.startDropped(w, r, req, dropNoAnswer, err)
+			return
+		}
 		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
 		return
 	}
 	if res.S3 == nil || len(res.S3.PreSignedURLs) == 0 {
-		twirpError(w, r, http.StatusInternalServerError, "internal", textNoStorage, fmt.Errorf("storage provider %q is not supported", res.Provider))
+		err := fmt.Errorf("storage provider %q is not supported", res.Provider)
+		if docker {
+			s.startDropped(w, r, req, dropNoStorage, err)
+			return
+		}
+		twirpError(w, r, http.StatusInternalServerError, "internal", textNoStorage, err)
 		return
 	}
 
-	idBytes := make([]byte, 16)
-	rand.Read(idBytes)
-	id := hex.EncodeToString(idBytes)
+	id := newUploadID(docker)
 
 	if _, running := s.entryIDs.LoadOrStore(entryKey(req.Key, req.Version), id); running {
 		twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 		return
 	}
-	e := &entry{key: req.Key, version: req.Version, upload: res.S3, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1}
+	e := &entry{key: req.Key, version: req.Version, upload: res.S3, docker: docker, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1}
 	e.active.Store(time.Now().UnixNano())
 	s.entries.Store(id, e)
-
-	// The Azure SDK in both clients accepts this shape: an Azurite-style path and a sig.
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"signed_upload_url": "http://" + r.Host + "/devstoreaccount1/upload/" + id + "?sig=" + id,
-		"message":           "",
-	})
+	writeUploadAddress(w, r, id)
 }
 
 // upload handles the file PUTs from the Azure SDK.
@@ -253,12 +352,29 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	v, ok := s.entries.Load(id)
 	if !ok {
-		http.Error(w, textInterrupted, http.StatusNotFound)
-		return
+		if !strings.HasPrefix(id, dockerUploadPrefix) {
+			http.Error(w, textInterrupted, http.StatusNotFound)
+			return
+		}
+		// A Docker save from before the server was started again. Its finalize notes it, as only
+		// the finalize names the key.
+		lost := &entry{docker: true, dropped: dropRestarted}
+		lost.active.Store(time.Now().UnixNano())
+		v, _ = s.entries.LoadOrStore(id, lost)
+		s.drops.any.Store(true)
 	}
 	e := v.(*entry)
 	e.active.Store(time.Now().UnixNano())
 	defer func() { e.active.Store(time.Now().UnixNano()) }()
+
+	e.mu.Lock()
+	dropped := e.dropped != ""
+	e.mu.Unlock()
+	if dropped {
+		io.Copy(io.Discard, r.Body)
+		uploaded(w, id)
+		return
+	}
 
 	var err error
 	q := r.URL.Query()
@@ -297,6 +413,14 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	default:
 		err = fmt.Errorf("%w: comp=%s", errUnsupported, q.Get("comp"))
 	}
+	if err != nil && e.docker {
+		io.Copy(io.Discard, r.Body)
+		e.mu.Lock()
+		s.dropLocked(e, dropReason(err), err)
+		e.mu.Unlock()
+		uploaded(w, id)
+		return
+	}
 	if err != nil {
 		log.Logger().Errorf("transparent cache: upload failed: %v", err)
 		// The client tries a 500 again, many times. An upload that can never work must not get one.
@@ -310,7 +434,11 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	uploaded(w, id)
+}
 
+// uploaded answers a file PUT the way Azure storage does.
+func uploaded(w http.ResponseWriter, id string) {
 	w.Header().Set("x-ms-request-id", id)
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
@@ -422,14 +550,26 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		twirpError(w, r, http.StatusBadRequest, "malformed", textUnreadable, err)
 		return
 	}
+	docker := isDocker(r)
 	id, ok := s.entryIDs.Load(entryKey(req.Key, req.Version))
 	if !ok {
-		twirpError(w, r, http.StatusNotFound, "not_found", textInterrupted, fmt.Errorf("no upload in progress for key %q", req.Key))
+		err := fmt.Errorf("no upload in progress for key %q", req.Key)
+		if docker {
+			// The upload was lost when the server was started again.
+			s.drops.note(req.Key, dropRestarted, err)
+			finalized(w, s.saved.Add(1))
+			return
+		}
+		twirpError(w, r, http.StatusNotFound, "not_found", textInterrupted, err)
 		return
 	}
 	v, ok := s.entries.Load(id)
 	if !ok {
 		// A second finalize for an upload that the first one has just finished.
+		if docker {
+			finalized(w, s.saved.Add(1))
+			return
+		}
 		twirpError(w, r, http.StatusNotFound, "not_found", textInterrupted, fmt.Errorf("no upload in progress for key %q", req.Key))
 		return
 	}
@@ -440,11 +580,34 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	e.active.Store(time.Now().UnixNano())
 	defer func() { e.active.Store(time.Now().UnixNano()) }()
 
+	// fail answers a finalize that cannot commit. A Docker save is given up and answered as done.
+	fail := func(status int, code, text, reason string, err error) {
+		if !e.docker {
+			twirpError(w, r, status, code, text, err)
+			return
+		}
+		s.dropLocked(e, reason, err)
+		s.entries.Delete(id)
+		s.entryIDs.CompareAndDelete(entryKey(req.Key, req.Version), id)
+		finalized(w, s.saved.Add(1))
+	}
+	if e.dropped != "" {
+		fail(0, "", "", e.dropped, nil)
+		return
+	}
+
 	// A finalize names its upload by key only, so it can be the finalize of an earlier upload of
 	// this key that was given up. Nothing is committed, or even flushed, before this upload's own
 	// client has said that every block is sent.
 	if !e.complete {
-		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q is not complete", req.Key))
+		err := fmt.Errorf("the upload for key %q is not complete", req.Key)
+		if !e.docker {
+			twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, err)
+			return
+		}
+		// The upload may be a newer one that is still running, so it is left to go on.
+		s.drops.note(req.Key, dropIncomplete, err)
+		finalized(w, s.saved.Add(1))
 		return
 	}
 
@@ -453,7 +616,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		err = s.flush(r.Context(), e, e.buf.Len())
 	}
 	if err != nil {
-		twirpError(w, r, http.StatusInternalServerError, "internal", textRefused, err)
+		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
 		return
 	}
 
@@ -464,7 +627,7 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	for n := 1; n <= len(e.parts); n++ {
 		etag, ok := e.parts[n]
 		if !ok {
-			twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
+			fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
 			return
 		}
 		partNumber := int32(n)
@@ -472,12 +635,12 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		stored += e.sizes[n]
 	}
 	if want := strings.Trim(string(req.SizeBytes), `"`); want != "" && want != "null" && want != strconv.FormatInt(stored, 10) {
-		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, stored, want))
+		fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, stored, want))
 		return
 	}
 
 	var res proxy.CommitCacheResponse
-	if err := s.callBackend(r.Context(), "/commit", proxy.CommitCacheRequest{
+	if err := s.callBackendForSave(r.Context(), "/commit", proxy.CommitCacheRequest{
 		CacheKey:     e.key,
 		CacheVersion: e.version,
 		UploadKey:    e.upload.UploadKey,
@@ -485,17 +648,20 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		Parts:        parts,
 		VCSType:      "github",
 	}, &res); err != nil {
-		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
+		fail(http.StatusInternalServerError, "internal", textNotSaved, dropNoAnswer, err)
 		return
 	}
 
 	s.entries.Delete(id)
 	s.entryIDs.CompareAndDelete(entryKey(req.Key, req.Version), id)
+	finalized(w, s.saved.Add(1))
+}
 
-	// The clients want entry_id as digits in a string.
+// finalized answers a finalize that is done. The clients want entry_id as digits in a string.
+func finalized(w http.ResponseWriter, entryID int64) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"entry_id": strconv.FormatInt(s.saved.Add(1), 10),
+		"entry_id": strconv.FormatInt(entryID, 10),
 		"message":  "",
 	})
 }
