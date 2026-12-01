@@ -33,6 +33,11 @@ type fakeBackend struct {
 	committed []proxy.S3CompletedPart
 	saved     bool
 	failPuts  int // storage refuses this many part uploads
+	reserves  int // how many reserve calls came
+	// reserveFails answers every reserve with this status, when set.
+	reserveFails int
+	// urls is how many part addresses a reserve hands out, maxParts when 0.
+	urls int
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -44,13 +49,22 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.reserves++
+		if f.reserveFails != 0 {
+			w.WriteHeader(f.reserveFails)
+			return
+		}
 		if f.saved {
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"code":"FVE","sub_code":"FVE_002","message":"cache entry already exists"}`)
 			return
 		}
 		var urls []string
-		for n := 1; n <= maxParts; n++ {
+		count := maxParts
+		if f.urls != 0 {
+			count = f.urls
+		}
+		for n := 1; n <= count; n++ {
 			urls = append(urls, fmt.Sprintf("%s/storage/%d", f.URL, n))
 		}
 		json.NewEncoder(w).Encode(proxy.ReserveCacheResponse{Provider: proxy.ProviderR2, S3: &proxy.S3ReserveCacheResponse{PreSignedURLs: urls, UploadKey: "k", UploadID: "u"}})

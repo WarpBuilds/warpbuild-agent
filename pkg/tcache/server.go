@@ -45,6 +45,8 @@ type Options struct {
 	// DownloadLimitMBPerSec caps how fast the whole VM downloads from storage, in megabytes
 	// (1,000,000 bytes) per second. 0 means no cap.
 	DownloadLimitMBPerSec int
+	// DropsFile is where Docker cache saves that were given up are noted. See drops.
+	DropsFile string
 }
 
 type server struct {
@@ -54,6 +56,7 @@ type server struct {
 	entries  sync.Map // upload id -> *entry
 	entryIDs sync.Map // key + version -> upload id
 	saved    atomic.Int64
+	drops    *drops
 
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // see downloadSlots
@@ -151,7 +154,7 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
