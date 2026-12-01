@@ -67,6 +67,13 @@ var uploadIdleAfter = 2 * time.Minute
 
 func entryKey(key, version string) string { return key + "\x00" + version }
 
+// clientHeader tells backend-cache that a call comes from this cache server, so its calls can be
+// counted apart from the WarpCache actions'. The ready check's lookup says so, so its miss on every
+// job is not counted as a cache miss.
+const clientHeader = "X-WarpBuild-Transparent-Cache"
+
+type readyCheckKey struct{}
+
 // callBackend calls backend-cache the same way pkg/proxy does.
 func (s *server) callBackend(ctx context.Context, path string, in, out any) error {
 	body, err := json.Marshal(in)
@@ -86,6 +93,10 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.opts.AuthToken)
+	req.Header.Set(clientHeader, "1")
+	if ctx.Value(readyCheckKey{}) != nil {
+		req.Header.Set(clientHeader, "ready-check")
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
