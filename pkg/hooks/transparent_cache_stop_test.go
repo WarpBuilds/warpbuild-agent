@@ -3,9 +3,12 @@
 package hooks
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/warpbuilds/warpbuild-agent/pkg/manager"
 )
 
 // The log line for a stopped cache server says why it stopped.
@@ -34,5 +37,25 @@ func TestTailWriterKeepsTheEnd(t *testing.T) {
 	tail.Write([]byte("boom"))
 	if got := tail.String(); got != " boom" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// A pre-start hook's variable reaches the runner on both kinds of manager, and a variable the
+// runner already has is kept.
+func TestAddRunnerEnv(t *testing.T) {
+	cri := &manager.ManagerOptions{GithubCRI: &manager.GithubCRIOptions{CMDOptions: &manager.CMDOptions{
+		Envs: manager.EnvironmentVariables{{Key: "KEEP", Value: "theirs"}},
+	}}}
+	addRunnerEnv(cri, "NEW", "x")
+	addRunnerEnv(cri, "KEEP", "ours")
+	got := cri.GithubCRI.CMDOptions.Envs
+	if len(got) != 2 || got[0].Value != "theirs" || got[1] != (manager.EnvironmentVariable{Key: "NEW", Value: "x"}) {
+		t.Fatalf("cri: %v", got)
+	}
+
+	t.Setenv("TCACHE_TEST_HOOK", "")
+	addRunnerEnv(&manager.ManagerOptions{Github: &manager.GithubOptions{}}, "TCACHE_TEST_HOOK", "y")
+	if os.Getenv("TCACHE_TEST_HOOK") != "y" {
+		t.Fatal("github: the variable was not set")
 	}
 }
