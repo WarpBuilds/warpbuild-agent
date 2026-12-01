@@ -61,7 +61,6 @@ func (m *ghWindowsCriManager) StartRunner(ctx context.Context, opts *StartRunner
 	cmd.Dir = m.CMDOptions.Dir
 
 	log.Logger().Infof("starting runner with command: %s", cmd.String())
-	log.Logger().Infof("JIT Token: %s", opts.JitToken)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
