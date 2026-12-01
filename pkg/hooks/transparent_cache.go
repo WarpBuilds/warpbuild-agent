@@ -3,10 +3,15 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -19,6 +24,13 @@ const TRANSPARENT_CACHE_HOOK = "TRANSPARENT_CACHE_HOOK"
 // The marker file sits next to the job hook (prerun.sh), which reads it. It exists only when the
 // agent has patched the runner.
 const transparentCacheMarker = ".warpbuild-transparent-cache"
+
+// The drops file sits next to the job hooks too. The cache server notes in it each Docker cache
+// save it gave up, and the job's last hook (postrun.sh) prints them in the job log.
+const transparentCacheDrops = ".warpbuild-transparent-cache-drops"
+
+// jobCompletedHook is the script the runner runs at the end of every job.
+const jobCompletedHook = "postrun.sh"
 
 // jobHookFunction is the name of the function in prerun.sh that points a job at the cache server.
 const jobHookFunction = "transparent_cache_setup"
@@ -63,6 +75,7 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 		}
 	}
 	marker := filepath.Join(filepath.Dir(jobHook), transparentCacheMarker)
+	drops := filepath.Join(filepath.Dir(jobHook), transparentCacheDrops)
 
 	// The job hook is what tells the job where the cache server is. It is downloaded apart from
 	// the agent, so it can be an older one that does not know about this.
@@ -88,11 +101,19 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 		// drop the marker, so the job hook does nothing.
 		if jobHook != "" {
 			os.Remove(marker)
+			os.Remove(drops)
 		}
 		if err := tcache.UnpatchRunner(runnerDir); err != nil {
 			log.Logger().Infof("transparent cache: is off, and the runner could not be checked for a patch: %v", err)
 		}
 		return nil
+	}
+
+	// A disk saved from an earlier job can hold that job's notes.
+	os.Remove(drops)
+	// The job's last hook prints the saves that were given up. An older tools folder has none.
+	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
+		addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed)
 	}
 
 	// Marker first, patch second. A patched runner with no marker breaks artifact calls, because
@@ -124,12 +145,18 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 			failures, forwardOnly := 0, false
 			for {
 				cmd := exec.Command(exe, "--launch-transparent-cache", "--settings", tc.SettingsFile)
-				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				// The last lines the server wrote, such as a panic and its stack, go into the log line
+				// that says it stopped.
+				last := &tailWriter{max: 16 << 10}
+				cmd.Stdout, cmd.Stderr = io.MultiWriter(os.Stdout, last), io.MultiWriter(os.Stderr, last)
+				cmd.Env = append(os.Environ(), tcache.DropsEnv+"="+drops)
 				if forwardOnly {
-					cmd.Env = append(os.Environ(), tcache.ForwardOnlyEnv+"=1")
+					cmd.Env = append(cmd.Env, tcache.ForwardOnlyEnv+"=1")
 				}
 				started := time.Now()
 				err := cmd.Run()
+				log.Logger().Errorf("transparent cache: the cache server stopped after %s: %s. Memory available on the VM: %s. Its last output:\n%s",
+					time.Since(started).Round(time.Second), stopReason(cmd.ProcessState, err), memoryAvailable(), last.String())
 				if time.Since(started) < quickFailure {
 					failures++
 				} else {
@@ -139,11 +166,91 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 					forwardOnly = true
 					log.Logger().Errorf("transparent cache: the cache server stopped %d times in a row, from now on it only forwards to GitHub", failures)
 				}
-				log.Logger().Errorf("transparent cache: the cache server stopped, starting it again: %v", err)
+				log.Logger().Infof("transparent cache: starting the cache server again")
 				time.Sleep(min(time.Second<<min(failures-1, 4), 10*time.Second))
 			}
 		}()
 	}
 	log.Logger().Infof("transparent cache: runner patched, marker at %s", marker)
 	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// addRunnerEnv gives the runner a variable, unless it already has one of that name. The runner
+// starts after the pre-start hooks.
+func addRunnerEnv(mo *manager.ManagerOptions, key, value string) {
+	switch {
+	case mo.GithubCRI != nil && mo.GithubCRI.CMDOptions != nil:
+		for _, env := range mo.GithubCRI.CMDOptions.Envs {
+			if env.Key == key {
+				return
+			}
+		}
+		mo.GithubCRI.CMDOptions.Envs = append(mo.GithubCRI.CMDOptions.Envs, manager.EnvironmentVariable{Key: key, Value: value})
+	case mo.Github != nil:
+		// This manager sets the runner's variables on the agent's own process, and the runner
+		// gets them when it starts.
+		if os.Getenv(key) == "" {
+			os.Setenv(key, value)
+		}
+	}
+}
+
+// stopReason says why the cache server stopped.
+func stopReason(state *os.ProcessState, err error) string {
+	if state == nil {
+		return fmt.Sprintf("it did not start: %v", err)
+	}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		if status.Signal() == syscall.SIGKILL {
+			return "killed (SIGKILL): the VM ran out of memory, or another program stopped it"
+		}
+		return "stopped by signal " + status.Signal().String()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Sprintf("exit code %d", exitErr.ExitCode())
+	}
+	return fmt.Sprintf("exit code %d", state.ExitCode())
+}
+
+// memoryAvailable reads the VM's available memory from /proc/meminfo, on Linux only.
+func memoryAvailable() string {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return "unknown"
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "MemAvailable:"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return "unknown"
+}
+
+// tailWriter keeps the last max bytes written to it.
+type tailWriter struct {
+	max int
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tailWriter) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = t.buf[len(t.buf)-t.max:]
+	}
+	return len(p), nil
+}
+
+func (t *tailWriter) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
 }

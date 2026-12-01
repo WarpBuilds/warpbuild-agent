@@ -96,6 +96,7 @@ archives:
       - tools/launchd/**
       - tools/systemd/**
       - tools/github/hooks/prerun.sh
+      - tools/github/hooks/postrun.sh
       - tools/github/hooks/prerun.ps1
       - tools/addons/**
       # Include only the platform-specific OpenTelemetry Collector binary
