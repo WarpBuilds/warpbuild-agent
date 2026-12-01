@@ -111,9 +111,9 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 
 	// A disk saved from an earlier job can hold that job's notes.
 	os.Remove(drops)
-	// The runner reads the variable when it starts, after this hook.
-	if _, err := os.Stat(filepath.Join(filepath.Dir(jobHook), jobCompletedHook)); err == nil && os.Getenv("ACTIONS_RUNNER_HOOK_JOB_COMPLETED") == "" {
-		os.Setenv("ACTIONS_RUNNER_HOOK_JOB_COMPLETED", filepath.Join(filepath.Dir(jobHook), jobCompletedHook))
+	// The job's last hook prints the saves that were given up. An older tools folder has none.
+	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
+		addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed)
 	}
 
 	// Marker first, patch second. A patched runner with no marker breaks artifact calls, because
@@ -173,6 +173,31 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	}
 	log.Logger().Infof("transparent cache: runner patched, marker at %s", marker)
 	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// addRunnerEnv gives the runner a variable, unless it already has one of that name. The runner
+// starts after the pre-start hooks.
+func addRunnerEnv(mo *manager.ManagerOptions, key, value string) {
+	switch {
+	case mo.GithubCRI != nil && mo.GithubCRI.CMDOptions != nil:
+		for _, env := range mo.GithubCRI.CMDOptions.Envs {
+			if env.Key == key {
+				return
+			}
+		}
+		mo.GithubCRI.CMDOptions.Envs = append(mo.GithubCRI.CMDOptions.Envs, manager.EnvironmentVariable{Key: key, Value: value})
+	case mo.Github != nil:
+		// This manager sets the runner's variables on the agent's own process, and the runner
+		// gets them when it starts.
+		if os.Getenv(key) == "" {
+			os.Setenv(key, value)
+		}
+	}
 }
 
 // stopReason says why the cache server stopped.
