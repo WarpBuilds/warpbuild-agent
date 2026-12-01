@@ -208,6 +208,10 @@ transparent_cache_setup() {
         || curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
         url="http://$address:$port/"
         echo "WarpBuild cache is on for this job."
+        # The depot CLI (v2.76.3 on) gives these back to the job as ACTIONS_RESULTS_URL and
+        # ACTIONS_CACHE_URL before it hands them to Depot's builders, which cannot reach this VM.
+        echo "UPSTREAM_ACTIONS_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
+        echo "UPSTREAM_ACTIONS_CACHE_URL=$github_url" >> "$GITHUB_ENV"
     else
         url="$github_url"
         echo "::warning::WarpBuild cache is not available for this job. Using GitHub's cache."
