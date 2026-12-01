@@ -380,9 +380,14 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	switch q.Get("comp") {
 	case "blocklist":
-		// The parts are committed in FinalizeCacheEntryUpload.
+		// The last blocks go to storage here, not in FinalizeCacheEntryUpload: the client tries
+		// a failed PUT again, and BuildKit does not try a failed finalize again. The parts are
+		// committed in the finalize.
 		e.mu.Lock()
-		e.complete = true
+		if err = s.flushFullParts(r.Context(), e); err == nil && e.buf.Len() > 0 {
+			err = s.flush(r.Context(), e, e.buf.Len())
+		}
+		e.complete = err == nil
 		e.mu.Unlock()
 	case "block":
 		// A "+" in the block id arrives as a space when the client does not escape it.

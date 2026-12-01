@@ -220,3 +220,29 @@ func TestDockerSaveAStaleFinalizeLeavesTheNewerUpload(t *testing.T) {
 	}
 	wantDrops(t, drops, dropIncomplete)
 }
+
+// Every byte of a Docker save is in storage once the block list arrives, so the finalize, which
+// BuildKit does not try again, only commits and is short.
+func TestDockerSaveStoresTheLastPartBeforeTheFinalize(t *testing.T) {
+	backend := newFakeBackend(t)
+	base := dockerServer(t, backend, filepath.Join(t.TempDir(), "drops"))
+
+	_, res := twirpAs(t, buildKitAgent, base, "CreateCacheEntry", `{"key":"buildkit-blob-1-sha256:aaa","version":"v1"}`)
+	uploadURL := res["signed_upload_url"].(string)
+	for i := 0; i < 70; i++ {
+		id := make([]byte, 64)
+		binary.BigEndian.PutUint32(id[16:], uint32(i))
+		put(t, strings.NewReplacer("-", "%2B", "_", "%2F").Replace(uploadURL+"&comp=block&blockid="+base64.URLEncoding.EncodeToString(id)), randomBytes(1<<20))
+	}
+	put(t, uploadURL+"&comp=blocklist", nil)
+	backend.mu.Lock()
+	stored := len(backend.parts[1]) + len(backend.parts[2])
+	backend.mu.Unlock()
+	if stored != 70<<20 {
+		t.Fatalf("after the block list storage holds %d bytes, want %d", stored, 70<<20)
+	}
+	finalizeDocker(t, base, "buildkit-blob-1-sha256:aaa", 70<<20)
+	if !backend.saved {
+		t.Fatal("not committed")
+	}
+}
