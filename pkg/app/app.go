@@ -328,6 +328,7 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			GitHubResultsURL:      transparentCache.GitHubResultsURL,
 			ForwardOnly:           os.Getenv(tcache.ForwardOnlyEnv) != "",
 			DownloadLimitMBPerSec: transparentCache.DownloadLimitMBPerSec,
+			GitHubURLFile:         os.Getenv(tcache.GitHubURLFileEnv),
 		}); err != nil {
 			log.Logger().Errorf("failed to start transparent cache: %v", err)
 			return err

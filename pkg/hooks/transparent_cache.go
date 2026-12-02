@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +118,10 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	// A server that stops soon after its start, quickFailures times in a row, is not going to
 	// work on this VM. From then on it is started in forward-only mode: it passes every call on
 	// to GitHub, so a job that is already running goes on with GitHub's cache.
+	// The server keeps GitHub's address next to the marker, where the agent can write. One that a
+	// server of an earlier job kept, as on a saved disk, is not this job's.
+	githubURLFile := filepath.Join(filepath.Dir(jobHook), ".warpbuild-transparent-cache-github-url")
+	_ = os.Remove(githubURLFile)
 	if exe, err := os.Executable(); err != nil {
 		log.Logger().Errorf("transparent cache: failed to start the cache server: %v", err)
 	} else {
@@ -125,11 +130,18 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 			for {
 				cmd := exec.Command(exe, "--launch-transparent-cache", "--settings", tc.SettingsFile)
 				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				cmd.Env = append(os.Environ(), tcache.GitHubURLFileEnv+"="+githubURLFile)
 				if forwardOnly {
-					cmd.Env = append(os.Environ(), tcache.ForwardOnlyEnv+"=1")
+					cmd.Env = append(cmd.Env, tcache.ForwardOnlyEnv+"=1")
 				}
 				started := time.Now()
-				err := cmd.Run()
+				err := cmd.Start()
+				if err == nil {
+					done := make(chan struct{})
+					go watchHealth(fmt.Sprintf("http://127.0.0.1:%d/_warpbuild/health", tc.Port), cmd.Process, done)
+					err = cmd.Wait()
+					close(done)
+				}
 				if time.Since(started) < quickFailure {
 					failures++
 				} else {
@@ -146,4 +158,43 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	}
 	log.Logger().Infof("transparent cache: runner patched, marker at %s", marker)
 	return nil
+}
+
+// The agent asks the cache server every healthEvery if it still answers. A server that has not
+// answered healthMisses times in a row is stuck, so it is stopped and started again like one that
+// crashed. A crash needs no check: the agent learns of it at once.
+var (
+	healthEvery   = 10 * time.Second
+	healthTimeout = 5 * time.Second
+	healthMisses  = 3
+)
+
+// watchHealth stops the process when it no longer answers at url, until done is closed.
+func watchHealth(url string, process *os.Process, done <-chan struct{}) {
+	client := &http.Client{Timeout: healthTimeout, Transport: &http.Transport{Proxy: nil}}
+	ticker := time.NewTicker(healthEvery)
+	defer ticker.Stop()
+	misses := 0
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+		resp, err := client.Get(url)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				misses = 0
+				continue
+			}
+			err = fmt.Errorf("status %d", resp.StatusCode)
+		}
+		misses++
+		if misses >= healthMisses {
+			log.Logger().Errorf("transparent cache: the cache server did not answer %d checks in a row, stopping it: %v", misses, err)
+			_ = process.Kill()
+			return
+		}
+	}
 }
