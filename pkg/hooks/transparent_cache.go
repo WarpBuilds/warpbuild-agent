@@ -118,8 +118,10 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	// A server that stops soon after its start, quickFailures times in a row, is not going to
 	// work on this VM. From then on it is started in forward-only mode: it passes every call on
 	// to GitHub, so a job that is already running goes on with GitHub's cache.
-	// GitHub's address that a server of an earlier job kept, as on a saved disk, is not this job's.
-	_ = os.Remove(tcache.GitHubURLFile(tc.SettingsFile))
+	// The server keeps GitHub's address next to the marker, where the agent can write. One that a
+	// server of an earlier job kept, as on a saved disk, is not this job's.
+	githubURLFile := filepath.Join(filepath.Dir(jobHook), ".warpbuild-transparent-cache-github-url")
+	_ = os.Remove(githubURLFile)
 	if exe, err := os.Executable(); err != nil {
 		log.Logger().Errorf("transparent cache: failed to start the cache server: %v", err)
 	} else {
@@ -128,8 +130,9 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 			for {
 				cmd := exec.Command(exe, "--launch-transparent-cache", "--settings", tc.SettingsFile)
 				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				cmd.Env = append(os.Environ(), tcache.GitHubURLFileEnv+"="+githubURLFile)
 				if forwardOnly {
-					cmd.Env = append(os.Environ(), tcache.ForwardOnlyEnv+"=1")
+					cmd.Env = append(cmd.Env, tcache.ForwardOnlyEnv+"=1")
 				}
 				started := time.Now()
 				err := cmd.Start()

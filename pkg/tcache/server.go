@@ -15,7 +15,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -49,15 +48,13 @@ type Options struct {
 	// (1,000,000 bytes) per second. 0 means no cap.
 	DownloadLimitMBPerSec int
 	// GitHubURLFile keeps GitHub's results address that the job hook gave, so a server started
-	// again in the middle of the job forwards to the same address. See GitHubURLFile().
+	// again in the middle of the job forwards to the same address. The agent sets it in
+	// GitHubURLFileEnv and removes the file when a job starts.
 	GitHubURLFile string
 }
 
-// GitHubURLFile is where the server keeps GitHub's results address for the job, next to the
-// agent's settings file. The agent removes it when a job starts.
-func GitHubURLFile(settingsFile string) string {
-	return filepath.Join(filepath.Dir(settingsFile), "transparent-cache-github-url")
-}
+// GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
+const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
 
 type server struct {
 	opts   Options
@@ -175,6 +172,7 @@ func newHandler(opts Options) http.Handler {
 	if data, err := os.ReadFile(opts.GitHubURLFile); opts.GitHubURLFile != "" && err == nil {
 		if u, err := url.Parse(strings.TrimSpace(string(data))); err == nil && s.githubAddress(u) {
 			s.githubURL.Store(u)
+			log.Logger().Infof("transparent cache: forwarding to GitHub's address from before the restart: %s", u)
 		}
 	}
 
