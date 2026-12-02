@@ -64,6 +64,8 @@ builds:
     # The agent only uses the storage HTTP client.
     flags:
       - -tags=disable_grpc_modules
+    ldflags:
+      - -s -w -X github.com/warpbuilds/warpbuild-agent/cmd/agentd/cmd.Version={{.Version}}
   - id: warpbuild-agentd-restarter
     binary: warpbuild-agentd-restarter
     env:

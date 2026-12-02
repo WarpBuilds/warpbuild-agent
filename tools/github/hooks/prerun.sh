@@ -166,4 +166,59 @@ if [ -n "$byoc_pre_hook" ]; then
     echo "User-defined pre-hook completed successfully."
 fi
 
+# Transparent cache: point the job's cache calls at the cache server on this VM.
+# The agent writes the marker file next to this script only when it has patched the runner, so
+# this does nothing on a stock runner. It runs in a subshell and can never fail the job.
+transparent_cache_setup() {
+    local marker
+    marker="$(dirname "$0")/.warpbuild-transparent-cache"
+    [ -f "$marker" ] || return 0
+
+    local port address runner_dir github_url worker_log
+    port=$(sed -n 's/^port=//p' "$marker")
+    address=$(sed -n 's/^address=//p' "$marker")
+    runner_dir=$(sed -n 's/^runner_dir=//p' "$marker")
+
+    # GitHub's real address is in the runner's newest Worker log. Match the whole line, because the
+    # same text can appear inside the workflow's own script. Try for up to 2 seconds.
+    for _ in 1 2 3 4; do
+        worker_log=$(ls -t "$runner_dir"/_diag/Worker_*.log 2>/dev/null | head -1)
+        github_url=$(sed -nE 's/^[[:space:]]*"ResultsServiceUrl": "(https?:\/\/[^"]*)",?[[:space:]]*$/\1/p' "$worker_log" 2>/dev/null | head -1)
+        [ -n "$github_url" ] && break
+        sleep 0.5
+    done
+    # A secret of the job that is a piece of the address is masked in the log, as "***".
+    case "$github_url" in *\**) github_url="" ;; esac
+    [ -n "$github_url" ] || github_url=$(sed -n 's/^github_results_url=//p' "$marker")
+    if [ -z "$github_url" ]; then
+        echo "::warning::WarpBuild cache: could not find GitHub's results address. Cache and artifact steps may fail."
+        return 0
+    fi
+
+    # GitHub's own address, for a build engine on another machine. It cannot reach the cache server
+    # on this VM, so WarpBuild's Docker actions hand it this address.
+    echo "WARPBUILD_GITHUB_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
+
+    # ACTIONS_CACHE_URL is the address of GitHub's old cache service, which is gone. The setup-*
+    # actions still skip caching when it is not set, so it gets the same address.
+    # A VM that has just booted can be slow to make its first connection, so a failed check gets
+    # one more try.
+    local url
+    if curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1 \
+        || curl -fsS -m 5 -X POST --data "$github_url" "http://127.0.0.1:$port/_warpbuild/ready" >/dev/null 2>&1; then
+        url="http://$address:$port/"
+        echo "WarpBuild cache is on for this job."
+        # The depot CLI (v2.76.3 on) gives these back to the job as ACTIONS_RESULTS_URL and
+        # ACTIONS_CACHE_URL before it hands them to Depot's builders, which cannot reach this VM.
+        echo "UPSTREAM_ACTIONS_RESULTS_URL=$github_url" >> "$GITHUB_ENV"
+        echo "UPSTREAM_ACTIONS_CACHE_URL=$github_url" >> "$GITHUB_ENV"
+    else
+        url="$github_url"
+        echo "::warning::WarpBuild cache is not available for this job. Using GitHub's cache."
+    fi
+    echo "ACTIONS_RESULTS_URL=$url" >> "$GITHUB_ENV"
+    echo "ACTIONS_CACHE_URL=$url" >> "$GITHUB_ENV"
+}
+( transparent_cache_setup ) || true
+
 echo -e "\nPrehook for WarpBuild runner instance '$RUNNER_NAME' completed successfully."
