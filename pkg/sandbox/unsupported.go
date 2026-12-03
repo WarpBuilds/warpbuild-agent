@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package sandbox
 
@@ -8,5 +8,5 @@ import (
 )
 
 func Serve(ctx context.Context, opts Options) error {
-	return errors.New("the sandbox data plane is only supported on darwin guests")
+	return errors.New("the sandbox data plane is only supported on darwin and linux guests")
 }
