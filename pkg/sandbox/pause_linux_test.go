@@ -260,10 +260,18 @@ func TestPausePrepareNeverFailsThePause(t *testing.T) {
 	}
 }
 
-// A command sees the image's environment, as a CI job does, with its own user's PATH and HOME on top.
+// A command sees the image's /etc/environment, as a CI job does, with the helper's PATH and the user's HOME on top,
+// and never the helper's own environment.
 func TestBuildEnvKeepsTheImageEnvironment(t *testing.T) {
-	t.Setenv("JAVA_HOME", "/usr/lib/jvm/x")
+	f := filepath.Join(t.TempDir(), "environment")
+	if err := os.WriteFile(f, []byte("PATH=\"/image/bin\"\nJAVA_HOME=\"/usr/lib/jvm/x\"\n# note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := imageEnvFile
+	imageEnvFile = f
+	t.Cleanup(func() { imageEnvFile = old })
 	t.Setenv("HOME", "/root")
+	t.Setenv("WARP_LEAKY_SECRET", "x")
 	u := &user.User{Username: "runner", HomeDir: "/home/runner"}
 	cmd := exec.Command("env")
 	cmd.Env = buildEnv(&procrpc.ProcessConfig{}, u)
@@ -276,7 +284,9 @@ func TestBuildEnvKeepsTheImageEnvironment(t *testing.T) {
 			t.Errorf("the command's environment lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(string(out), "HOME=/root\n") {
-		t.Error("the helper's HOME leaked into the command")
+	for _, banned := range []string{"HOME=/root\n", "WARP_LEAKY_SECRET", "PATH=/image/bin\n"} {
+		if strings.Contains(string(out), banned) {
+			t.Errorf("the command's environment has %q", banned)
+		}
 	}
 }
