@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,12 +159,17 @@ func expandPath(p string, u *user.User) string {
 }
 
 func buildEnv(cfg *rpc.ProcessConfig, u *user.User) []string {
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + u.HomeDir,
-		"USER=" + u.Username,
-		"LOGNAME=" + u.Username,
+	var env []string
+	if runtime.GOOS == "linux" {
+		// the helper's unit loads the image's /etc/environment (JAVA_HOME and the like), as a CI job sees it
+		env = os.Environ()
 	}
+	env = append(env,
+		"PATH="+os.Getenv("PATH"),
+		"HOME="+u.HomeDir,
+		"USER="+u.Username,
+		"LOGNAME="+u.Username,
+	)
 	for k, v := range cfg.GetEnvs() {
 		env = append(env, k+"="+v)
 	}
