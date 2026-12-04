@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin || linux
 
 package sandbox
 
@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,14 +159,39 @@ func expandPath(p string, u *user.User) string {
 }
 
 func buildEnv(cfg *rpc.ProcessConfig, u *user.User) []string {
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + u.HomeDir,
-		"USER=" + u.Username,
-		"LOGNAME=" + u.Username,
+	var env []string
+	if runtime.GOOS == "linux" {
+		env = imageEnv(imageEnvFile)
 	}
+	env = append(env,
+		"PATH="+os.Getenv("PATH"),
+		"HOME="+u.HomeDir,
+		"USER="+u.Username,
+		"LOGNAME="+u.Username,
+	)
 	for k, v := range cfg.GetEnvs() {
 		env = append(env, k+"="+v)
+	}
+
+	return env
+}
+
+// imageEnvFile holds the Linux image's variables (JAVA_HOME and the like), which a CI job sees.
+var imageEnvFile = "/etc/environment"
+
+// imageEnv reads KEY=VALUE lines from path, dropping quotes; never the helper's own environment.
+func imageEnv(path string) []string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var env []string
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || k == "" || strings.HasPrefix(k, "#") {
+			continue
+		}
+		env = append(env, k+"="+strings.Trim(v, `"'`))
 	}
 
 	return env
