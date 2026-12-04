@@ -363,3 +363,28 @@ func TestRemoveBlock(t *testing.T) {
 		t.Fatalf("a missing bazelrc: %v", err)
 	}
 }
+
+func TestAddBlock(t *testing.T) {
+	block := blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:4100\ncommon --experimental_remote_cache_eviction_retries=5\n" + blockEnd + "\n"
+	dir := t.TempDir()
+	for name, tc := range map[string]struct{ in, want string }{
+		"missing":             {"", block},
+		"no block":            {otherRC, otherRC + block},
+		"no trailing newline": {"build -c opt", "build -c opt\n" + block},
+		"an older block":      {otherRC + blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:9\n" + blockEnd + "\ntest -c\n", otherRC + "test -c\n" + block},
+		"the same block":      {otherRC + block, otherRC + block},
+	} {
+		path := filepath.Join(dir, name)
+		if name != "missing" {
+			if err := os.WriteFile(path, []byte(tc.in), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := addBlock(path, 4100); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}

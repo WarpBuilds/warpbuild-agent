@@ -81,6 +81,10 @@ func TestAttachOnce(t *testing.T) {
 	if err != nil || !s.Attached || s.AttachMS < 20 || s.AttachError != "" {
 		t.Fatalf("stats after the attach = %+v, %v", s, err)
 	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(gt.backend.sent()); n != 0 {
+		t.Fatalf("an attach that worked sent %d stats before the job ended", n)
+	}
 }
 
 func TestAttachRefused(t *testing.T) {
@@ -99,6 +103,9 @@ func TestAttachRefused(t *testing.T) {
 	if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "switch_off") {
 		t.Fatalf("stats = %+v", s)
 	}
+	if sent := gt.backend.waitSent(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "switch_off") {
+		t.Fatalf("stats sent at the refusal = %+v", sent[0])
+	}
 
 	gt.restart(t)
 	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "switch_off") {
@@ -106,6 +113,10 @@ func TestAttachRefused(t *testing.T) {
 	}
 	if n := gt.backend.attachCalls(); n != 1 {
 		t.Fatalf("a restarted cache serve asked again: %d requests", n)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(gt.backend.sent()); n != 1 {
+		t.Fatalf("a restarted cache serve sent the refusal again: %d sends", n)
 	}
 }
 

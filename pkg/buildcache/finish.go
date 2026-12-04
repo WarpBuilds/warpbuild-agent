@@ -37,7 +37,7 @@ type trimFunc func(ctx context.Context, root string, cutoff time.Time) (deleted 
 func finish(ctx context.Context, opts Options, disk Disk, trimCache trimFunc, logger log.ILogger) error {
 	ctx, cancel := context.WithTimeout(ctx, finishBudget)
 	defer cancel()
-	// systemd runs ExecStop while cache serve still runs, and also between a crash and its restart.
+	// ExecStop runs while cache serve still runs. systemd skips it when serve crashes, so the second branch is only a guard.
 	if pid, ok := parsePID(os.Getenv("MAINPID")); ok {
 		if err := stopProcess(pid, serveStop); err != nil {
 			logger.Warnf("%v", err)
@@ -189,9 +189,37 @@ func removeBlock(path string) error {
 	if err != nil {
 		return err
 	}
+	kept := withoutBlock(string(b))
+	if kept == string(b) {
+		return nil
+	}
+
+	return os.WriteFile(path, []byte(kept), 0o644)
+}
+
+// The block the setup script writes, so a restarted cache serve puts back what cache finish took out.
+func addBlock(path string, port int) error {
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	rc := withoutBlock(string(b))
+	if rc != "" && !strings.HasSuffix(rc, "\n") {
+		rc += "\n"
+	}
+	rc += fmt.Sprintf("%s\ncommon --remote_cache=grpc://127.0.0.1:%d\ncommon --experimental_remote_cache_eviction_retries=5\n%s\n",
+		blockBegin, port, blockEnd)
+	if rc == string(b) {
+		return nil
+	}
+
+	return writeAtomic(path, []byte(rc), 0o644)
+}
+
+func withoutBlock(rc string) string {
 	var kept strings.Builder
 	in := false
-	for _, line := range strings.SplitAfter(string(b), "\n") {
+	for _, line := range strings.SplitAfter(rc, "\n") {
 		switch strings.TrimRight(line, "\r\n") {
 		case blockBegin:
 			in = true
@@ -206,9 +234,6 @@ func removeBlock(path string) error {
 			kept.WriteString(line)
 		}
 	}
-	if kept.String() == string(b) {
-		return nil
-	}
 
-	return os.WriteFile(path, []byte(kept.String()), 0o644)
+	return kept.String()
 }

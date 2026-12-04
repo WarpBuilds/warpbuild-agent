@@ -54,6 +54,9 @@ func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
 	if err != nil {
 		return err
 	}
+	if w, err := writer(opts.EnvFile); err == nil {
+		stats.update(func(s *Stats) { s.Writer = w })
+	}
 	g := newGate(ctx, opts.disk(), opts.Backend, stats, filepath.Join(opts.MountDir, storeDir), logger)
 	gs := reapi.New(g, stats).GRPC()
 
@@ -66,6 +69,11 @@ func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
 	if err := writeAtomic(portPath, []byte(strconv.Itoa(port)+"\n"), 0o644); err != nil {
 		ln.Close()
 		return err
+	}
+	if opts.Bazelrc != "" {
+		if err := addBlock(opts.Bazelrc, port); err != nil {
+			logger.Warnf("add the cache to %s: %v", opts.Bazelrc, err)
+		}
 	}
 	logger.Infof("serving the Bazel cache on 127.0.0.1:%d", port)
 

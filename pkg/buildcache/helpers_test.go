@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type logs struct {
@@ -119,6 +120,18 @@ func (f *fakeBackend) sent() []Stats {
 	defer f.mu.Unlock()
 
 	return append([]Stats(nil), f.stats...)
+}
+
+func (f *fakeBackend) waitSent(t *testing.T, n int) []Stats {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if s := f.sent(); len(s) >= n {
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d stats sent, want %d", len(f.sent()), n)
+		}
+	}
 }
 
 type fakeDisk struct {
