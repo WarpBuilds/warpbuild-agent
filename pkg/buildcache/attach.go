@@ -69,6 +69,7 @@ func (g *gate) wait(timeout time.Duration) {
 }
 
 func (g *gate) attach() {
+	defer g.reportFailure()
 	defer close(g.done)
 	started := time.Now()
 	mounted, err := g.disk.Mounted()
@@ -90,6 +91,18 @@ func (g *gate) attach() {
 	g.stats.attached(time.Since(started), g.err)
 	if err := g.stats.flush(); err != nil {
 		g.log.Warnf("write the stats: %v", err)
+	}
+}
+
+// A VM without a cache disk is stopped with no shutdown, so cache finish never runs to send these.
+func (g *gate) reportFailure() {
+	if g.err == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, statsTimeout)
+	defer cancel()
+	if err := g.backend.sendStats(ctx, g.stats.snapshot()); err != nil {
+		g.log.Warnf("send the stats: %v", err)
 	}
 }
 

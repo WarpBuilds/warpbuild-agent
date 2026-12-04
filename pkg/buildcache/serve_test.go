@@ -158,7 +158,12 @@ func TestServe(t *testing.T) {
 
 func TestServeAfterARefusedAttach(t *testing.T) {
 	b := newFakeBackend(t, http.StatusForbidden)
-	s := startServe(t, plainOptions(t, b))
+	opts := plainOptions(t, b)
+	opts.EnvFile = filepath.Join(t.TempDir(), "bazel-cache.env")
+	if err := os.WriteFile(opts.EnvFile, []byte("WRITE=true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := startServe(t, opts)
 	caps, cas, _ := s.clients(t)
 	ctx := context.Background()
 	d := digest.Of([]byte("x"))
@@ -173,6 +178,34 @@ func TestServeAfterARefusedAttach(t *testing.T) {
 	}
 	if n := b.attachCalls(); n != 1 {
 		t.Fatalf("%d attach requests", n)
+	}
+	if sent := b.waitSent(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "switch_off") {
+		t.Fatalf("stats sent at the refusal = %+v", sent[0])
+	}
+}
+
+func TestServePutsTheBazelrcBack(t *testing.T) {
+	opts := plainOptions(t, newFakeBackend(t, http.StatusOK))
+	opts.Bazelrc = filepath.Join(t.TempDir(), "bazel.bazelrc")
+	if err := os.WriteFile(opts.Bazelrc, []byte(otherRC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := startServe(t, opts)
+	want := otherRC + blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:" + s.port +
+		"\ncommon --experimental_remote_cache_eviction_retries=5\n" + blockEnd + "\n"
+	if got, _ := os.ReadFile(opts.Bazelrc); string(got) != want {
+		t.Fatalf("bazelrc:\n%s\nwant:\n%s", got, want)
+	}
+	s.stop(t)
+	if err := removeBlock(opts.Bazelrc); err != nil {
+		t.Fatal(err)
+	}
+
+	if s = startServe(t, opts); !strings.Contains(want, ":"+s.port+"\n") {
+		t.Fatalf("a restart moved to port %s", s.port)
+	}
+	if got, _ := os.ReadFile(opts.Bazelrc); string(got) != want {
+		t.Fatalf("after a restart, bazelrc:\n%s\nwant:\n%s", got, want)
 	}
 }
 
