@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -255,5 +257,26 @@ func TestPausePrepareNeverFailsThePause(t *testing.T) {
 	}
 	if took := time.Since(start); took > pauseBudget {
 		t.Errorf("took %s, over the %s budget", took, pauseBudget)
+	}
+}
+
+// A command sees the image's environment, as a CI job does, with its own user's PATH and HOME on top.
+func TestBuildEnvKeepsTheImageEnvironment(t *testing.T) {
+	t.Setenv("JAVA_HOME", "/usr/lib/jvm/x")
+	t.Setenv("HOME", "/root")
+	u := &user.User{Username: "runner", HomeDir: "/home/runner"}
+	cmd := exec.Command("env")
+	cmd.Env = buildEnv(&procrpc.ProcessConfig{}, u)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"JAVA_HOME=/usr/lib/jvm/x\n", "HOME=/home/runner\n"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the command's environment lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "HOME=/root\n") {
+		t.Error("the helper's HOME leaked into the command")
 	}
 }
