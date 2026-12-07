@@ -16,6 +16,7 @@ import (
 )
 
 type gateTest struct {
+	console   *console
 	backend   *fakeBackend
 	disk      *fakeDisk
 	statsPath string
@@ -29,7 +30,9 @@ func newGateTest(t *testing.T, disk *fakeDisk, codes ...int) *gateTest {
 	if disk.dir == "" {
 		disk.dir = filepath.Join(t.TempDir(), "mnt")
 	}
-	gt := &gateTest{backend: newFakeBackend(t, codes...), disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{}}
+	gt := &gateTest{
+		backend: newFakeBackend(t, codes...), console: newConsole(t), disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{},
+	}
 	gt.restart(t)
 
 	return gt
@@ -42,7 +45,7 @@ func (gt *gateTest) restart(t *testing.T) {
 		t.Fatal(err)
 	}
 	gt.stats = stats
-	gt.gate = newGate(context.Background(), gt.disk, gt.backend.backend(), stats, filepath.Join(gt.disk.dir, storeDir), gt.logs)
+	gt.gate = newGate(context.Background(), gt.disk, gt.backend.backend(), stats, filepath.Join(gt.disk.dir, storeDir), gt.console.path, gt.logs)
 }
 
 func TestAttachOnce(t *testing.T) {
@@ -82,28 +85,46 @@ func TestAttachOnce(t *testing.T) {
 		t.Fatalf("stats after the attach = %+v, %v", s, err)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if n := len(gt.backend.sent()); n != 0 {
+	if n := len(gt.console.stats(t)); n != 0 {
 		t.Fatalf("an attach that worked sent %d stats before the job ended", n)
 	}
 }
 
-func TestStartAttachesBeforeAnyCall(t *testing.T) {
+func TestARefusedRequestReportsBeforeAnyCall(t *testing.T) {
+	gt := newGateTest(t, &fakeDisk{}, http.StatusForbidden)
+	gt.gate.start()
+	if sent := gt.console.waitStats(t, 1); !strings.Contains(sent[0].AttachError, "switch_off") {
+		t.Fatalf("stats sent at the refusal = %+v", sent[0])
+	}
+	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "switch_off") {
+		t.Fatalf("a call after the refusal = %v", err)
+	}
+	if mounts, _ := gt.disk.count(); mounts != 0 || gt.backend.attachCalls() != 1 {
+		t.Fatalf("%d mounts and %d attach requests, want 0 and 1", mounts, gt.backend.attachCalls())
+	}
+}
+
+func TestStartRequestsWithoutMounting(t *testing.T) {
 	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
 	gt.gate.start()
 	gt.gate.start()
 	select {
-	case <-gt.gate.done:
+	case <-gt.gate.requested:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the attach never finished")
+		t.Fatal("the attach was never requested")
 	}
-	if mounts, _ := gt.disk.count(); mounts != 1 || gt.backend.attachCalls() != 1 {
-		t.Fatalf("%d mounts and %d attach requests before any call", mounts, gt.backend.attachCalls())
+	time.Sleep(50 * time.Millisecond)
+	if mounts, _ := gt.disk.count(); mounts != 0 || gt.backend.attachCalls() != 1 {
+		t.Fatalf("%d mounts and %d attach requests before any call, want 0 and 1", mounts, gt.backend.attachCalls())
+	}
+	if s, err := readStats(gt.statsPath); err != nil || !s.idle() {
+		t.Fatalf("stats after the request = %+v, %v; want nothing to report", s, err)
 	}
 	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
-		t.Fatalf("Store after the start = %v, %v", st, err)
+		t.Fatalf("Store = %v, %v", st, err)
 	}
-	if n := gt.backend.attachCalls(); n != 1 {
-		t.Fatalf("a call after the start attached again: %d requests", n)
+	if mounts, _ := gt.disk.count(); mounts != 1 || gt.backend.attachCalls() != 1 {
+		t.Fatalf("after the first call: %d mounts and %d attach requests, want 1 and 1", mounts, gt.backend.attachCalls())
 	}
 }
 
@@ -123,7 +144,7 @@ func TestAttachRefused(t *testing.T) {
 	if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "switch_off") {
 		t.Fatalf("stats = %+v", s)
 	}
-	if sent := gt.backend.waitSent(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "switch_off") {
+	if sent := gt.console.waitStats(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "switch_off") {
 		t.Fatalf("stats sent at the refusal = %+v", sent[0])
 	}
 
@@ -135,7 +156,7 @@ func TestAttachRefused(t *testing.T) {
 		t.Fatalf("a restarted cache serve asked again: %d requests", n)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if n := len(gt.backend.sent()); n != 1 {
+	if n := len(gt.console.stats(t)); n != 1 {
 		t.Fatalf("a restarted cache serve sent the refusal again: %d sends", n)
 	}
 }

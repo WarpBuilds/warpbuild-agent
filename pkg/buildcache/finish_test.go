@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -78,6 +79,12 @@ func newFinishTest(t *testing.T, write string, stats Stats) *finishTest {
 	return ft
 }
 
+func (ft *finishTest) reported(t *testing.T) []Stats {
+	t.Helper()
+
+	return (&console{path: ft.opts.Console}).stats(t)
+}
+
 func (ft *finishTest) run(t *testing.T, ctx context.Context) {
 	t.Helper()
 	if err := finish(ctx, ft.opts, ft.disk, ft.trim, &logs{}); err != nil {
@@ -126,7 +133,7 @@ func TestFinishWriter(t *testing.T) {
 	before.Writer, before.TrimDays = true, 30
 	after := before
 	after.EntriesTrimmed = 2
-	if sent := ft.backend.sent(); len(sent) != 2 || sent[0] != before || sent[1] != after {
+	if sent := ft.reported(t); len(sent) != 2 || sent[0] != before || sent[1] != after {
 		t.Fatalf("sent %+v, want the stats before the trim, then with its count: %+v", sent, after)
 	}
 	if got, _ := readStats(filepath.Join(ft.opts.RunDir, statsFile)); got != after {
@@ -166,7 +173,7 @@ func TestFinishTrimsMoreOfAFullDisk(t *testing.T) {
 		if left := ft.left(t); !slices.Equal(left, tc.left) {
 			t.Fatalf("%v full: left entries %v days old", tc.full, left)
 		}
-		sent := ft.backend.sent()
+		sent := ft.reported(t)
 		if len(sent) != 2 || sent[0].TrimDays != tc.days || sent[1].TrimDays != tc.days || sent[1].EntriesTrimmed != tc.trimmed {
 			t.Fatalf("%v full: sent %+v", tc.full, sent)
 		}
@@ -180,7 +187,7 @@ func TestFinishReader(t *testing.T) {
 		if left := ft.left(t); !slices.Equal(left, []int{31, 29, 3}) {
 			t.Fatalf("WRITE=%q: left entries %v days old", write, left)
 		}
-		if sent := ft.backend.sent(); len(sent) != 1 || sent[0] != used {
+		if sent := ft.reported(t); len(sent) != 1 || sent[0] != used {
 			t.Fatalf("WRITE=%q: sent %+v", write, sent)
 		}
 	}
@@ -196,7 +203,7 @@ func TestFinishWriterThatMadeNoCalls(t *testing.T) {
 	}
 	want := unused
 	want.Writer = true
-	if sent := ft.backend.sent(); len(sent) != 1 || sent[0] != want {
+	if sent := ft.reported(t); len(sent) != 1 || sent[0] != want {
 		t.Fatalf("sent %+v, want %+v", sent, want)
 	}
 	if _, unmounts := ft.disk.count(); unmounts != 1 {
@@ -212,7 +219,7 @@ func TestFinishSendsNothingForAnIdleJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		ft.run(t, context.Background())
-		if sent := ft.backend.sent(); len(sent) != 0 {
+		if sent := ft.reported(t); len(sent) != 0 {
 			t.Fatalf("WRITE=%s: sent %+v for a job that never used the cache", write, sent)
 		}
 	}
@@ -221,7 +228,7 @@ func TestFinishSendsNothingForAnIdleJob(t *testing.T) {
 func TestFinishSendsAJobStoppedDuringTheAttach(t *testing.T) {
 	ft := newFinishTest(t, "false", Stats{AttachError: errUnfinished.Error()})
 	ft.run(t, context.Background())
-	if sent := ft.backend.sent(); len(sent) != 1 || sent[0].AttachError != errUnfinished.Error() {
+	if sent := ft.reported(t); len(sent) != 1 || sent[0].AttachError != errUnfinished.Error() {
 		t.Fatalf("sent %+v", sent)
 	}
 }
@@ -234,7 +241,7 @@ func TestFinishLeavesACrashedServeAlone(t *testing.T) {
 	if left := ft.left(t); !slices.Equal(left, []int{31, 29, 3}) {
 		t.Fatalf("trimmed before a restart: left %v", left)
 	}
-	if sent := ft.backend.sent(); len(sent) != 0 {
+	if sent := ft.reported(t); len(sent) != 0 {
 		t.Fatalf("sent %+v before a restart", sent)
 	}
 	if now, _ := os.ReadFile(ft.opts.Bazelrc); string(now) != string(rc) {
@@ -269,21 +276,29 @@ func TestFinishStopsServe(t *testing.T) {
 	if time.Since(started) > serveStop {
 		t.Fatal("waited too long for cache serve to stop")
 	}
-	if sent := ft.backend.sent(); len(sent) != 1 {
+	if sent := ft.reported(t); len(sent) != 1 {
 		t.Fatalf("sent %+v", sent)
 	}
 }
 
 func TestFinishSendsAgainWhenTheFirstSendFailed(t *testing.T) {
 	ft := newFinishTest(t, "true", used)
-	ft.backend.failStats = 1
+	prev, fails := openConsole, 1
+	openConsole = func(path string) (io.WriteCloser, error) {
+		if fails > 0 {
+			fails--
+			return nil, errors.New("the console is gone")
+		}
+		return prev(path)
+	}
+	t.Cleanup(func() { openConsole = prev })
 	for _, p := range ft.aged[31] {
 		if err := os.Chtimes(p, time.Now(), time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ft.run(t, context.Background())
-	if sent := ft.backend.sent(); len(sent) != 1 || sent[0].EntriesTrimmed != 0 || !sent[0].Writer {
+	if sent := ft.reported(t); len(sent) != 1 || sent[0].EntriesTrimmed != 0 || !sent[0].Writer {
 		t.Fatalf("sent %+v", sent)
 	}
 }
@@ -310,7 +325,7 @@ func TestFinishAfterTheDiskFailed(t *testing.T) {
 	}
 	want := failed
 	want.Writer = true
-	if sent := ft.backend.sent(); len(sent) != 1 || sent[0] != want {
+	if sent := ft.reported(t); len(sent) != 1 || sent[0] != want {
 		t.Fatalf("sent %+v, want %+v", sent, want)
 	}
 	if left := ft.left(t); !slices.Equal(left, []int{31, 29, 3}) {
@@ -324,7 +339,7 @@ func TestFinishWhenTheTrimFindsTheDiskFailed(t *testing.T) {
 	ft.trim = func(context.Context, string, time.Time) (int64, bool, error) { return 2, false, lost }
 	ft.run(t, context.Background())
 
-	sent := ft.backend.sent()
+	sent := ft.reported(t)
 	if len(sent) != 2 || sent[0].AttachError != "" || sent[1].AttachError != lost.Error() || sent[1].EntriesTrimmed != 2 {
 		t.Fatalf("sent %+v", sent)
 	}
@@ -346,15 +361,15 @@ func TestFinishToldToStop(t *testing.T) {
 	}
 }
 
-func TestFinishWithoutSettingsStillUnmounts(t *testing.T) {
+func TestFinishNeedsNoSettings(t *testing.T) {
 	ft := newFinishTest(t, "true", used)
 	ft.opts.Backend = Backend{}
 	ft.run(t, context.Background())
 	if _, unmounts := ft.disk.count(); unmounts != 1 {
 		t.Fatalf("%d unmounts", unmounts)
 	}
-	if sent := ft.backend.sent(); len(sent) != 0 {
-		t.Fatalf("sent %+v without settings", sent)
+	if sent := ft.reported(t); len(sent) != 2 || sent[1].EntriesTrimmed != 2 {
+		t.Fatalf("reported %+v without the agent's settings, want the stats before and after the trim", sent)
 	}
 }
 

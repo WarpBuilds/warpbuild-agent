@@ -111,15 +111,3 @@ func reason(body []byte) string {
 
 	return strings.TrimSpace(string(body[:200])) + "…"
 }
-
-func (b Backend) sendStats(ctx context.Context, s Stats) error {
-	code, body, err := b.post(ctx, "/build_cache/stats", s)
-	if err != nil {
-		return err
-	}
-	if code/100 != 2 {
-		return fmt.Errorf("backend-core answered the stats with %d: %s", code, reason(body))
-	}
-
-	return nil
-}

@@ -22,9 +22,14 @@ type gate struct {
 	backend        Backend
 	stats          *counters
 	root           string
+	console        string
 	log            log.ILogger
 	requestTimeout time.Duration
 	deviceWait     time.Duration
+
+	requestOnce sync.Once
+	requested   chan struct{}
+	requestErr  error
 
 	once sync.Once
 	done chan struct{}
@@ -32,14 +37,19 @@ type gate struct {
 	err  error
 }
 
-func newGate(ctx context.Context, disk Disk, backend Backend, stats *counters, root string, logger log.ILogger) *gate {
+func newGate(ctx context.Context, disk Disk, backend Backend, stats *counters, root, console string, logger log.ILogger) *gate {
 	g := &gate{
-		ctx: ctx, disk: disk, backend: backend, stats: stats, root: root, log: logger,
-		requestTimeout: attachRequestTimeout, deviceWait: deviceWait, done: make(chan struct{}),
+		ctx: ctx, disk: disk, backend: backend, stats: stats, root: root, console: console, log: logger,
+		requestTimeout: attachRequestTimeout, deviceWait: deviceWait, requested: make(chan struct{}), done: make(chan struct{}),
 	}
 	if s := stats.snapshot(); s.AttachError != "" {
+		err := errors.New(s.AttachError)
+		g.requestOnce.Do(func() {
+			g.requestErr = err
+			close(g.requested)
+		})
 		g.once.Do(func() {
-			g.err = errors.New(s.AttachError)
+			g.err = err
 			close(g.done)
 		})
 	}
@@ -48,11 +58,11 @@ func newGate(ctx context.Context, disk Disk, backend Backend, stats *counters, r
 }
 
 func (g *gate) start() {
-	g.once.Do(func() { go g.attach() })
+	g.requestOnce.Do(func() { go g.request() })
 }
 
 func (g *gate) Store(ctx context.Context) (*store.Store, error) {
-	g.start()
+	g.once.Do(func() { go g.attach() })
 	select {
 	case <-g.done:
 		return g.st, g.err
@@ -72,10 +82,33 @@ func (g *gate) wait(timeout time.Duration) {
 	}
 }
 
+func (g *gate) request() {
+	defer close(g.requested)
+	if mounted, err := g.disk.Mounted(); err == nil && mounted {
+		return
+	}
+	g.stats.attaching()
+	g.flush()
+	ctx, cancel := context.WithTimeout(g.ctx, g.requestTimeout)
+	resp, err := g.backend.attach(ctx)
+	cancel()
+	if err != nil {
+		g.requestErr = err
+		g.once.Do(func() { go g.attach() })
+
+		return
+	}
+	g.stats.update(func(s *Stats) { s.AttachError = "" })
+	g.flush()
+	g.log.Infof("attach %s: volume %s in %s", resp.Status, resp.VolumeID, resp.Region)
+}
+
 func (g *gate) attach() {
 	defer g.reportFailure()
 	defer close(g.done)
 	started := time.Now()
+	g.start()
+	<-g.requested
 	mounted, err := g.disk.Mounted()
 	if err == nil && !mounted {
 		err = g.mount()
@@ -98,15 +131,13 @@ func (g *gate) attach() {
 	}
 }
 
-// A VM without a cache disk is stopped with no shutdown, so cache finish never runs to send these.
+// A VM without a cache disk is stopped with no shutdown, so cache finish never runs to report these.
 func (g *gate) reportFailure() {
 	if g.err == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(g.ctx, statsTimeout)
-	defer cancel()
-	if err := g.backend.sendStats(ctx, g.stats.snapshot()); err != nil {
-		g.log.Warnf("send the stats: %v", err)
+	if err := report(g.console, g.stats.snapshot()); err != nil {
+		g.log.Warnf("report the stats: %v", err)
 	}
 }
 
@@ -119,19 +150,19 @@ func (g *gate) lost(err error) {
 }
 
 func (g *gate) mount() error {
+	if g.requestErr != nil {
+		return g.requestErr
+	}
 	g.stats.attaching()
-	if err := g.stats.flush(); err != nil {
-		g.log.Warnf("write the stats: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(g.ctx, g.requestTimeout)
-	resp, err := g.backend.attach(ctx)
-	cancel()
-	if err != nil {
-		return err
-	}
-	g.log.Infof("attach %s: volume %s in %s", resp.Status, resp.VolumeID, resp.Region)
-	ctx, cancel = context.WithTimeout(g.ctx, g.deviceWait)
+	g.flush()
+	ctx, cancel := context.WithTimeout(g.ctx, g.deviceWait)
 	defer cancel()
 
 	return g.disk.Mount(ctx)
+}
+
+func (g *gate) flush() {
+	if err := g.stats.flush(); err != nil {
+		g.log.Warnf("write the stats: %v", err)
+	}
 }

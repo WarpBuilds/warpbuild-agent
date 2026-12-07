@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -39,12 +40,10 @@ func (l *logs) String() string {
 type fakeBackend struct {
 	srv *httptest.Server
 
-	mu        sync.Mutex
-	codes     []int
-	attaches  int
-	stats     []Stats
-	failStats int
-	hold      chan struct{}
+	mu       sync.Mutex
+	codes    []int
+	attaches int
+	hold     chan struct{}
 }
 
 const (
@@ -97,19 +96,6 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 		default:
 			_, _ = w.Write([]byte("upstream unavailable"))
 		}
-	case "stats":
-		if f.failStats > 0 {
-			f.failStats--
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		var s Stats
-		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		f.stats = append(f.stats, s)
-		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -139,21 +125,49 @@ func (f *fakeBackend) attachCalls() int {
 	return f.attaches
 }
 
-func (f *fakeBackend) sent() []Stats {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+type console struct{ path string }
 
-	return append([]Stats(nil), f.stats...)
+func newConsole(t *testing.T) *console {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ttyS0")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return &console{path: path}
 }
 
-func (f *fakeBackend) waitSent(t *testing.T, n int) []Stats {
+func (c *console) stats(t *testing.T) []Stats {
+	t.Helper()
+	b, err := os.ReadFile(c.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(b), "\n")
+	var out []Stats
+	for _, line := range lines[:len(lines)-1] {
+		rest, ok := strings.CutPrefix(line, statsLine)
+		if !ok {
+			t.Fatalf("a console line that isn't stats: %q", line)
+		}
+		var s Stats
+		if err := json.Unmarshal([]byte(rest), &s); err != nil {
+			t.Fatalf("a stats line that isn't JSON: %q", line)
+		}
+		out = append(out, s)
+	}
+
+	return out
+}
+
+func (c *console) waitStats(t *testing.T, n int) []Stats {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if s := f.sent(); len(s) >= n {
+		if s := c.stats(t); len(s) >= n {
 			return s
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d stats sent, want %d", len(f.sent()), n)
+			t.Fatalf("%d stats on the console, want %d", len(c.stats(t)), n)
 		}
 	}
 }

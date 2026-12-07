@@ -86,7 +86,9 @@ func plainOptions(t *testing.T, b *fakeBackend) Options {
 	t.Helper()
 	dir := t.TempDir()
 
-	return Options{Backend: b.backend(), RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), PlainDir: true}
+	return Options{
+		Backend: b.backend(), RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path, PlainDir: true,
+	}
 }
 
 func waitForStats(t *testing.T, opts Options, ok func(Stats) bool) {
@@ -116,6 +118,11 @@ func TestServe(t *testing.T) {
 		t.Fatalf("GetCapabilities during the attach = %v", err)
 	}
 	release()
+	waitForStats(t, opts, func(st Stats) bool { return st.AttachError == "" })
+	time.Sleep(50 * time.Millisecond)
+	if _, err := os.Stat(opts.MountDir); !os.IsNotExist(err) {
+		t.Fatalf("the disk was mounted before any call: %v", err)
+	}
 	out := []byte("an output")
 	d := digest.Of(out)
 	missing, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{{Hash: d.HashString(), SizeBytes: d.Size}}})
@@ -193,7 +200,7 @@ func TestServeAfterARefusedAttach(t *testing.T) {
 	if n := b.attachCalls(); n != 1 {
 		t.Fatalf("%d attach requests", n)
 	}
-	if sent := b.waitSent(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "switch_off") {
+	if sent := (&console{path: opts.Console}).waitStats(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "switch_off") {
 		t.Fatalf("stats sent at the refusal = %+v", sent[0])
 	}
 }

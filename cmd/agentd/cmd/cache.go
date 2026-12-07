@@ -23,7 +23,7 @@ var cacheCmd = &cobra.Command{
 
 var cacheServeCmd = &cobra.Command{
 	Use:   "serve",
-	Short: "Serve REAPI on 127.0.0.1; the first data call attaches the repo's cache disk",
+	Short: "Serve REAPI on 127.0.0.1; ask for the repo's cache disk at once and mount it on the first data call",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, err := cacheLogger()
 		if err != nil {
@@ -42,16 +42,13 @@ var cacheServeCmd = &cobra.Command{
 
 var cacheFinishCmd = &cobra.Command{
 	Use:   "finish",
-	Short: "Stop the cache: trim it if this job saves it, send the stats and unmount the disk",
+	Short: "Stop the cache: trim it if this job saves it, print the stats on the console and unmount the disk",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, err := cacheLogger()
 		if err != nil {
 			return err
 		}
 		opts := cacheFlags
-		if opts.Backend, err = cacheBackend(); err != nil {
-			logger.Warnf("%v", err)
-		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
 
@@ -96,6 +93,7 @@ func init() {
 	f.StringVar(&cacheFlags.MountDir, "mount-dir", "/mnt/warpbuild-cache", "where the cache disk is mounted")
 	f.StringVar(&cacheFlags.EnvFile, "env-file", "/etc/warpbuild/bazel-cache.env", "the setup script's settings, with WRITE=true for jobs whose disk is saved")
 	f.StringVar(&cacheFlags.Bazelrc, "bazelrc", "/etc/bazel.bazelrc", "the bazelrc whose cache block cache finish removes")
+	f.StringVar(&cacheFlags.Console, "console", "/dev/ttyS0", "the serial console the stats are printed on, for sandboxd to read when the VM stops")
 	f.BoolVar(&cacheFlags.PlainDir, "plain-dir", false, "serve --mount-dir as a plain directory: no disk to find, format or mount")
 	cacheCmd.AddCommand(cacheServeCmd, cacheFinishCmd)
 	rootCmd.AddCommand(cacheCmd)

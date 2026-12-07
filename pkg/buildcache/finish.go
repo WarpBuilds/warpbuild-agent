@@ -20,7 +20,6 @@ import (
 const (
 	finishBudget = 25 * time.Second
 	serveStop    = 5 * time.Second
-	statsTimeout = 5 * time.Second
 	trimBudget   = 20 * time.Second
 	afterTrim    = 5 * time.Second
 
@@ -78,17 +77,12 @@ func finish(ctx context.Context, opts Options, disk Disk, trimCache trimFunc, lo
 	}
 
 	send := func() bool { return false }
-	switch err := opts.Backend.validate(); {
-	case stats.idle():
-		logger.Infof("the cache was not used; no stats to send")
-	case err != nil:
-		logger.Warnf("not sending the stats: %v", err)
-	default:
+	if stats.idle() {
+		logger.Infof("the cache was not used; no stats to report")
+	} else {
 		send = func() bool {
-			ctx, cancel := context.WithTimeout(ctx, statsTimeout)
-			defer cancel()
-			if err := opts.Backend.sendStats(ctx, stats); err != nil {
-				logger.Warnf("send the stats: %v", err)
+			if err := report(opts.Console, stats); err != nil {
+				logger.Warnf("report the stats: %v", err)
 				return false
 			}
 			return true

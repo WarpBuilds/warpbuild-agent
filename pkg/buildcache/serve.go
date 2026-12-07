@@ -32,6 +32,7 @@ type Options struct {
 	MountDir string
 	EnvFile  string
 	Bazelrc  string
+	Console  string
 	PlainDir bool
 }
 
@@ -57,7 +58,7 @@ func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
 	if w, err := writer(opts.EnvFile); err == nil {
 		stats.update(func(s *Stats) { s.Writer = w })
 	}
-	g := newGate(ctx, opts.disk(), opts.Backend, stats, filepath.Join(opts.MountDir, storeDir), logger)
+	g := newGate(ctx, opts.disk(), opts.Backend, stats, filepath.Join(opts.MountDir, storeDir), opts.Console, logger)
 	gs := reapi.New(g, stats).GRPC()
 
 	portPath := filepath.Join(opts.RunDir, portFile)
