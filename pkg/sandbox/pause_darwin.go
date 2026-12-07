@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+const (
+	unmountTimeout = 20 * time.Second
+	unmountRetries = 3
+	unmountBackoff = 2 * time.Second
+)
+
 // preparePause stops the writers and unmounts the data volume so the pause saves a clean disk.
 func (s *Server) preparePause(ctx context.Context) pausePrepareResult {
 	if s.opts.DataVolume == "" {
