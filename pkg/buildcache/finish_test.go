@@ -186,6 +186,24 @@ func TestFinishReader(t *testing.T) {
 	}
 }
 
+func TestFinishWriterThatMadeNoCalls(t *testing.T) {
+	unused := Stats{Attached: true, AttachMS: 900}
+	ft := newFinishTest(t, "true", unused)
+	ft.run(t, context.Background())
+
+	if left := ft.left(t); !slices.Equal(left, []int{31, 29, 3}) {
+		t.Fatalf("left entries %v days old", left)
+	}
+	want := unused
+	want.Writer = true
+	if sent := ft.backend.sent(); len(sent) != 1 || sent[0] != want {
+		t.Fatalf("sent %+v, want %+v", sent, want)
+	}
+	if _, unmounts := ft.disk.count(); unmounts != 1 {
+		t.Fatalf("%d unmounts", unmounts)
+	}
+}
+
 func TestFinishSendsNothingForAnIdleJob(t *testing.T) {
 	for _, write := range []string{"true", "false"} {
 		ft := newFinishTest(t, write, Stats{})

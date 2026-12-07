@@ -75,6 +75,7 @@ func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
 			logger.Warnf("add the cache to %s: %v", opts.Bazelrc, err)
 		}
 	}
+	g.start()
 	logger.Infof("serving the Bazel cache on 127.0.0.1:%d", port)
 
 	served := make(chan error, 1)

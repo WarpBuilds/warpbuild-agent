@@ -87,6 +87,26 @@ func TestAttachOnce(t *testing.T) {
 	}
 }
 
+func TestStartAttachesBeforeAnyCall(t *testing.T) {
+	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
+	gt.gate.start()
+	gt.gate.start()
+	select {
+	case <-gt.gate.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the attach never finished")
+	}
+	if mounts, _ := gt.disk.count(); mounts != 1 || gt.backend.attachCalls() != 1 {
+		t.Fatalf("%d mounts and %d attach requests before any call", mounts, gt.backend.attachCalls())
+	}
+	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
+		t.Fatalf("Store after the start = %v, %v", st, err)
+	}
+	if n := gt.backend.attachCalls(); n != 1 {
+		t.Fatalf("a call after the start attached again: %d requests", n)
+	}
+}
+
 func TestAttachRefused(t *testing.T) {
 	gt := newGateTest(t, &fakeDisk{}, http.StatusForbidden)
 	for range 3 {
@@ -232,6 +252,22 @@ func TestIdle(t *testing.T) {
 	} {
 		if got := s.idle(); got != want {
 			t.Errorf("%+v idle = %v", s, got)
+		}
+	}
+}
+
+func TestUsed(t *testing.T) {
+	for s, want := range map[Stats]bool{
+		{}: false,
+		{Attached: true, AttachMS: 900, Writer: true, TrimDays: 30, EntriesTrimmed: 4}: false,
+		{AttachError: "refused"}: false,
+		{Hits: 1}:                true,
+		{Misses: 1}:              true,
+		{BytesRead: 1}:           true,
+		{BytesWritten: 1}:        true,
+	} {
+		if got := s.used(); got != want {
+			t.Errorf("%+v used = %v", s, got)
 		}
 	}
 }

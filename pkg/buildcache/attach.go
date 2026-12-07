@@ -47,8 +47,12 @@ func newGate(ctx context.Context, disk Disk, backend Backend, stats *counters, r
 	return g
 }
 
-func (g *gate) Store(ctx context.Context) (*store.Store, error) {
+func (g *gate) start() {
 	g.once.Do(func() { go g.attach() })
+}
+
+func (g *gate) Store(ctx context.Context) (*store.Store, error) {
+	g.start()
 	select {
 	case <-g.done:
 		return g.st, g.err

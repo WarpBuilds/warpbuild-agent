@@ -65,6 +65,10 @@ func finish(ctx context.Context, opts Options, disk Disk, trimCache trimFunc, lo
 		logger.Warnf("not trimming: %s", stats.AttachError)
 		trim = false
 	}
+	if trim && !stats.used() {
+		logger.Infof("not trimming: the job made no cache calls, so its disk is not saved")
+		trim = false
+	}
 	if trim {
 		full, err := disk.Usage()
 		if err != nil {

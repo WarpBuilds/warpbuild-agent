@@ -29,6 +29,10 @@ func (s Stats) idle() bool {
 	return s == Stats{}
 }
 
+func (s Stats) used() bool {
+	return s.Hits != 0 || s.Misses != 0 || s.BytesRead != 0 || s.BytesWritten != 0
+}
+
 func readStats(path string) (Stats, error) {
 	var s Stats
 	b, err := os.ReadFile(path)

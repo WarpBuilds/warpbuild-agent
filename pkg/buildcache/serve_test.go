@@ -89,19 +89,33 @@ func plainOptions(t *testing.T, b *fakeBackend) Options {
 	return Options{Backend: b.backend(), RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), PlainDir: true}
 }
 
+func waitForStats(t *testing.T, opts Options, ok func(Stats) bool) {
+	t.Helper()
+	path := filepath.Join(opts.RunDir, statsFile)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		st, err := readStats(path)
+		if err == nil && ok(st) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stats = %+v, %v", st, err)
+		}
+	}
+}
+
 func TestServe(t *testing.T) {
 	b := newFakeBackend(t, http.StatusOK)
+	release := b.holdAttaches(t)
 	opts := plainOptions(t, b)
 	s := startServe(t, opts)
 	caps, cas, ac := s.clients(t)
 	ctx := context.Background()
 
+	waitForStats(t, opts, func(st Stats) bool { return st.AttachError == errUnfinished.Error() })
 	if _, err := caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("GetCapabilities during the attach = %v", err)
 	}
-	if n := b.attachCalls(); n != 0 {
-		t.Fatalf("Capabilities attached the disk: %d requests", n)
-	}
+	release()
 	out := []byte("an output")
 	d := digest.Of(out)
 	missing, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{{Hash: d.HashString(), SizeBytes: d.Size}}})

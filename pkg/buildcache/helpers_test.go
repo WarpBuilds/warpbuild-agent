@@ -44,6 +44,7 @@ type fakeBackend struct {
 	attaches  int
 	stats     []Stats
 	failStats int
+	hold      chan struct{}
 }
 
 const (
@@ -70,6 +71,16 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"code":"invalid_token","description":"Failed to verify token"}`))
 		return
+	}
+	f.mu.Lock()
+	hold := f.hold
+	f.mu.Unlock()
+	if hold != nil && strings.TrimPrefix(r.URL.Path, prefix) == "attach" {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -102,6 +113,19 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func (f *fakeBackend) holdAttaches(t *testing.T) (release func()) {
+	t.Helper()
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.hold = hold
+	f.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+
+	return release
 }
 
 func (f *fakeBackend) backend() Backend {
