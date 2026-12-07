@@ -4,13 +4,6 @@ package sandbox
 
 import (
 	"net/http"
-	"time"
-)
-
-const (
-	unmountTimeout = 20 * time.Second
-	unmountRetries = 3
-	unmountBackoff = 2 * time.Second
 )
 
 type pausePrepareResult struct {
