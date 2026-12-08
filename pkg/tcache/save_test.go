@@ -1,0 +1,387 @@
+package tcache
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/warpbuilds/warpbuild-agent/pkg/log"
+	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
+)
+
+func TestMain(m *testing.M) {
+	log.Init(&log.InitOptions{})
+	os.Exit(m.Run())
+}
+
+// fakeBackend stands in for backend-cache and for storage.
+type fakeBackend struct {
+	*httptest.Server
+	mu        sync.Mutex
+	parts     map[int][]byte
+	committed []proxy.S3CompletedPart
+	saved     bool
+	failPuts  int // storage refuses this many part uploads
+	reserves  int // how many reserve calls came
+	// reserveFails answers every reserve with this status, when set.
+	reserveFails int
+	// urls is how many part addresses a reserve hands out, maxParts when 0.
+	urls int
+}
+
+func newFakeBackend(t *testing.T) *fakeBackend {
+	f := &fakeBackend{parts: map[int][]byte{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/cache/reserve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token" {
+			t.Errorf("reserve: wrong Authorization header")
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.reserves++
+		if f.reserveFails != 0 {
+			w.WriteHeader(f.reserveFails)
+			return
+		}
+		if f.saved {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"code":"FVE","sub_code":"FVE_002","message":"cache entry already exists"}`)
+			return
+		}
+		var urls []string
+		count := maxParts
+		if f.urls != 0 {
+			count = f.urls
+		}
+		for n := 1; n <= count; n++ {
+			urls = append(urls, fmt.Sprintf("%s/storage/%d", f.URL, n))
+		}
+		json.NewEncoder(w).Encode(proxy.ReserveCacheResponse{Provider: proxy.ProviderR2, S3: &proxy.S3ReserveCacheResponse{PreSignedURLs: urls, UploadKey: "k", UploadID: "u"}})
+	})
+	mux.HandleFunc("PUT /storage/{n}", func(w http.ResponseWriter, r *http.Request) {
+		var n int
+		fmt.Sscan(r.PathValue("n"), &n)
+		data, _ := io.ReadAll(r.Body)
+		if int64(len(data)) != r.ContentLength {
+			t.Errorf("part %d: no Content-Length", n)
+		}
+		f.mu.Lock()
+		if f.failPuts > 0 {
+			f.failPuts--
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		f.parts[n] = data
+		f.mu.Unlock()
+		w.Header().Set("ETag", fmt.Sprintf(`"etag-%d"`, n))
+	})
+	mux.HandleFunc("POST /v1/cache/commit", func(w http.ResponseWriter, r *http.Request) {
+		var req proxy.CommitCacheRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		f.committed, f.saved = req.Parts, true
+		f.mu.Unlock()
+		fmt.Fprint(w, `{}`)
+	})
+	f.Server = httptest.NewServer(mux)
+	t.Cleanup(f.Close)
+	return f
+}
+
+// file returns what storage holds after the commit: the committed parts joined in order.
+func (f *fakeBackend) file(t *testing.T) []byte {
+	var out []byte
+	for i, p := range f.committed {
+		if int(*p.PartNumber) != i+1 || *p.ETag != fmt.Sprintf(`"etag-%d"`, i+1) {
+			t.Fatalf("committed part %d is wrong: number %d etag %s", i+1, *p.PartNumber, *p.ETag)
+		}
+		out = append(out, f.parts[i+1]...)
+	}
+	return out
+}
+
+func twirp(t *testing.T, base, method, body string) (int, map[string]any) {
+	resp, err := http.Post(base+twirpPrefix+method, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func put(t *testing.T, url string, body []byte) {
+	req, _ := http.NewRequest(http.MethodPut, url, bytes.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("x-ms-request-id") == "" {
+		t.Errorf("PUT got status %d, x-ms-request-id %q", resp.StatusCode, resp.Header.Get("x-ms-request-id"))
+	}
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	rand.Read(b)
+	return b
+}
+
+func startSave(t *testing.T) (*fakeBackend, string, string) {
+	backend := newFakeBackend(t)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token"}))
+	t.Cleanup(srv.Close)
+
+	status, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	uploadURL := res["signed_upload_url"].(string)
+	if !strings.HasPrefix(uploadURL, srv.URL+"/devstoreaccount1/upload/") || !strings.Contains(uploadURL, "?sig=") {
+		t.Fatalf("unexpected upload url %s", uploadURL)
+	}
+	return backend, srv.URL, uploadURL
+}
+
+func finishSave(t *testing.T, backend *fakeBackend, base string, sizeBytes string, want []byte) {
+	status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":`+sizeBytes+`}`)
+	if status != 200 || res["ok"] != true || res["entry_id"] != "1" {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if !bytes.Equal(backend.file(t), want) {
+		t.Fatalf("stored file differs from what was uploaded")
+	}
+
+	// A saved key must be refused with already_exists.
+	status, res = twirp(t, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != http.StatusConflict || res["code"] != "already_exists" {
+		t.Fatalf("second create: status %d, %v", status, res)
+	}
+}
+
+// actions/cache: big blocks, many at once, in any order. size_bytes is a string.
+func TestSaveToolkit(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+
+	blocks := [][]byte{randomBytes(6 << 20), randomBytes(6 << 20), randomBytes(100)}
+	var wg sync.WaitGroup
+	for i := len(blocks) - 1; i >= 0; i-- {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+			put(t, uploadURL+"&comp=block&blockid="+id, blocks[i])
+		}()
+	}
+	wg.Wait()
+	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
+
+	finishSave(t, backend, base, `"12583012"`, bytes.Join(blocks, nil))
+	if len(backend.committed) != 3 {
+		t.Fatalf("want one part per block, got %d parts", len(backend.committed))
+	}
+}
+
+// BuildKit: 1 MiB blocks one after another. size_bytes is a number.
+func TestSaveBuildKit(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+
+	var want []byte
+	for i := 0; i < 70; i++ {
+		block := randomBytes(1 << 20)
+		want = append(want, block...)
+		id := make([]byte, 64)
+		binary.BigEndian.PutUint32(id[16:], uint32(i))
+		url := uploadURL + "&comp=block&blockid=" + base64.URLEncoding.EncodeToString(id)
+		url = strings.NewReplacer("-", "%2B", "_", "%2F").Replace(url)
+		put(t, url, block)
+		if i == 5 {
+			put(t, url, block) // a retried block must not be stored twice
+		}
+	}
+	put(t, uploadURL+"&comp=blocklist", nil)
+
+	finishSave(t, backend, base, "73400320", want)
+	if len(backend.committed) != 2 || len(backend.parts[1]) != partSize {
+		t.Fatalf("want a %d byte part and a small last part, got %d parts", partSize, len(backend.committed))
+	}
+}
+
+// A small file comes as one PUT with no block id.
+func TestSaveSinglePut(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+	want := randomBytes(1000)
+	put(t, uploadURL, want)
+	finishSave(t, backend, base, "1000", want)
+}
+
+// Storage refuses a part more often than the server tries it, so the client's own retry of the
+// block has to get it stored. Every part but the last must still be exactly partSize: R2 refuses
+// an upload whose parts differ in size. The blocks do not divide a part evenly.
+func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+	block := 5 << 20
+	blocks := 30
+
+	var want []byte
+	for i := 0; i < blocks; i++ {
+		data := randomBytes(block)
+		want = append(want, data...)
+		id := make([]byte, 64)
+		binary.BigEndian.PutUint32(id[16:], uint32(i))
+		url := uploadURL + "&comp=block&blockid=" + base64.URLEncoding.EncodeToString(id)
+		url = strings.NewReplacer("-", "%2B", "_", "%2F").Replace(url)
+		if i == 12 { // the block that fills the first part
+			backend.mu.Lock()
+			backend.failPuts = 3
+			backend.mu.Unlock()
+			req, _ := http.NewRequest(http.MethodPut, url, bytes.NewReader(data))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode == http.StatusCreated {
+				t.Fatalf("the block must fail while storage refuses its part: %v, %v", resp, err)
+			}
+			resp.Body.Close()
+		}
+		put(t, url, data)
+	}
+	put(t, uploadURL+"&comp=blocklist", nil)
+
+	finishSave(t, backend, base, fmt.Sprint(blocks*block), want)
+	if len(backend.committed) != 3 || len(backend.parts[1]) != partSize || len(backend.parts[2]) != partSize {
+		t.Fatalf("want two parts of %d bytes and a smaller last one, got %d parts of %d and %d bytes",
+			partSize, len(backend.committed), len(backend.parts[1]), len(backend.parts[2]))
+	}
+}
+
+// Two builds can export the same layer at once. The second save of a key is told it exists while
+// the first is running, and a finalize that comes twice is refused, not mixed up with another upload.
+func TestSaveSameKeyTwice(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+
+	status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != http.StatusConflict || res["code"] != "already_exists" {
+		t.Fatalf("second create while the first is running: status %d, %v", status, res)
+	}
+	// Another key is not affected.
+	if status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k2","version":"v1"}`); status != 200 || res["ok"] != true {
+		t.Fatalf("create of another key: status %d, %v", status, res)
+	}
+
+	data := randomBytes(1 << 20)
+	put(t, uploadURL, data)
+	finishSave(t, backend, base, "1048576", data)
+	if status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":1048576}`); status != http.StatusNotFound {
+		t.Fatalf("second finalize: status %d, %v", status, res)
+	}
+}
+
+// A save that was given up half way must not block its key for the rest of the job.
+func TestSaveAfterAGivenUpUpload(t *testing.T) {
+	old := uploadIdleAfter
+	uploadIdleAfter = 200 * time.Millisecond
+	defer func() { uploadIdleAfter = old }()
+
+	backend, base, _ := startSave(t) // the first upload of k1, never finished
+	time.Sleep(300 * time.Millisecond)
+
+	status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create after a given-up upload: status %d, %v", status, res)
+	}
+	data := randomBytes(1 << 20)
+	put(t, res["signed_upload_url"].(string), data)
+	finishSave(t, backend, base, "1048576", data)
+}
+
+// Only a whole file is committed: a finalize before the client's block list, with a part missing,
+// or with a size that differs from what was stored, is refused and nothing is saved.
+func TestSaveRefusesAnIncompleteUpload(t *testing.T) {
+	blockURL := func(uploadURL string, i int) string {
+		return uploadURL + "&comp=block&blockid=" + base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+	}
+	refused := func(backend *fakeBackend, base, sizeBytes string) {
+		t.Helper()
+		status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":`+sizeBytes+`}`)
+		if status != http.StatusPreconditionFailed || res["code"] != "failed_precondition" || backend.saved {
+			t.Fatalf("finalize: status %d, %v, saved %v", status, res, backend.saved)
+		}
+	}
+
+	// No block list yet: this is how the finalize of a given-up upload meets a newer one.
+	backend, base, uploadURL := startSave(t)
+	put(t, blockURL(uploadURL, 0), randomBytes(100))
+	refused(backend, base, "100")
+
+	// Block 1 of 3 never arrived.
+	backend, base, uploadURL = startSave(t)
+	put(t, blockURL(uploadURL, 0), randomBytes(100))
+	put(t, blockURL(uploadURL, 2), randomBytes(100))
+	put(t, uploadURL+"&comp=blocklist", nil)
+	refused(backend, base, "300")
+
+	// Fewer bytes than the client says.
+	backend, base, uploadURL = startSave(t)
+	put(t, uploadURL, randomBytes(100))
+	refused(backend, base, `"999"`)
+}
+
+// An error says in the job log that the cache is WarpBuild's and what happened. BuildKit, which
+// fails the build on a failed cache save, is also told how to keep the build going. An upload
+// that can never work gets an answer the client does not try again.
+func TestSaveErrorsForTheJobLog(t *testing.T) {
+	_, base, uploadURL := startSave(t)
+
+	call := func(userAgent string) map[string]any {
+		req, _ := http.NewRequest(http.MethodPost, base+twirpPrefix+"FinalizeCacheEntryUpload", strings.NewReader(`{"key":"k1","version":"v1","size_bytes":1}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	if got := call("actions/cache-4.0.3"); got["msg"] != textIncomplete || got["message"] != textIncomplete {
+		t.Fatalf("actions/cache: %v", got)
+	}
+	if got := call("buildkit/v0.35"); got["message"] != textIncomplete+textBuildKit {
+		t.Fatalf("BuildKit: %v", got)
+	}
+
+	put := func(url string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPut, url, strings.NewReader("x"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(body))
+	}
+	tooFar := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", maxParts))
+	if status, body := put(uploadURL + "&comp=block&blockid=" + tooFar); status != http.StatusRequestEntityTooLarge || body != textTooLarge {
+		t.Fatalf("a part over the limit: %d %q", status, body)
+	}
+	unknown := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	if status, body := put(uploadURL + "&comp=block&blockid=" + unknown); status != http.StatusBadRequest || body != textUnsupported {
+		t.Fatalf("a block id of another client: %d %q", status, body)
+	}
+}
