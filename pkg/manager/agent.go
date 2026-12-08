@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
-	transparentcache "github.com/warpbuilds/warpbuild-agent/pkg/transparent-cache"
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
 )
 
@@ -32,13 +31,45 @@ type AgentOptions struct {
 	ExitFileLocation string `json:"exit_file_location"`
 	// WindowsOptions are options for the windows agent.
 	WindowsOptions *WindowsOptions `json:"windows_options"`
-	// TransparentCacheOginyPort is the port for the transparent cache oginy server.
-	TransparentCacheOginyPort int `json:"transparent_cache_oginy_port"`
-	TelemetryPort             int `json:"telemetry_port"`
+	// SettingsFile is the agent's settings file. The cache server, which the agent starts as its
+	// own child, reads the same one.
+	SettingsFile string `json:"settings_file"`
+	// TransparentCache is nil when transparent cache is off for the job this VM is given. It is
+	// set when the job arrives, from the job's variables.
+	TransparentCache *TransparentCacheOptions `json:"transparent_cache"`
+	TelemetryPort    int                      `json:"telemetry_port"`
 	// CacheBackendHost + RunnerVerificationToken let a claude agent upload its deliverables to
 	// backend-cache (via the node warp-cache client).
 	CacheBackendHost        string `json:"cache_backend_host"`
 	RunnerVerificationToken string `json:"runner_verification_token"`
+}
+
+// TransparentCacheVariable is the job variable that turns transparent cache on. The backend sets
+// it only for a job that gets it, because a VM can start before its organization is known. Its
+// value is the settings as JSON.
+const TransparentCacheVariable = "WARPBUILD_TRANSPARENT_CACHE"
+
+type TransparentCacheOptions struct {
+	// SettingsFile is passed to the cache server.
+	SettingsFile     string `json:"settings_file"`
+	Port             int    `json:"port"`
+	GitHubResultsURL string `json:"github_results_url"`
+}
+
+// transparentCacheForJob reads the job's variables. It gives nil when the job does not have
+// transparent cache on, or its settings cannot be read: the job then uses GitHub's cache.
+func transparentCacheForJob(variables map[string]string, settingsFile string) *TransparentCacheOptions {
+	value := variables[TransparentCacheVariable]
+	if value == "" {
+		return nil
+	}
+	transparentCache := &TransparentCacheOptions{Port: 49161}
+	if err := json.Unmarshal([]byte(value), transparentCache); err != nil {
+		log.Logger().Errorf("transparent cache: off, the job's settings could not be read: %v", err)
+		return nil
+	}
+	transparentCache.SettingsFile = settingsFile
+	return transparentCache
 }
 
 type WindowsOptions struct {
@@ -170,21 +201,14 @@ func (a *agentImpl) handleGithubAllocation(ctx context.Context, opts *StartAgent
 		os.Setenv(key, val)
 	}
 
+	a.opts.TransparentCache = transparentCacheForJob(*allocationDetails.GhRunnerApplicationDetails.Variables, a.opts.SettingsFile)
+
 	if opts.Manager.Provider == ProviderGithubCRI {
 		for key, val := range *allocationDetails.GhRunnerApplicationDetails.Variables {
 			opts.Manager.GithubCRI.CMDOptions.Envs = append(opts.Manager.GithubCRI.CMDOptions.Envs, EnvironmentVariable{
 				Key:   key,
 				Value: val,
 			})
-		}
-	}
-
-	// Read WARPBUILD_TRANSPARENT_CACHE_ENABLED and if it is true, then start the transparent cache server
-	if (*allocationDetails.GhRunnerApplicationDetails.Variables)["WARPBUILD_TRANSPARENT_CACHE_ENABLED"] == "true" {
-		log.Logger().Infof("Starting transparent cache server")
-		if err := transparentcache.SetupNetworking(a.opts.TransparentCacheOginyPort); err != nil {
-			log.Logger().Errorf("failed to configure networking for transparent cache: %v", err)
-			return err
 		}
 	}
 
