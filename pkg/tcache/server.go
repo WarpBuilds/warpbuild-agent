@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -46,9 +47,16 @@ type Options struct {
 	// DownloadLimitMBPerSec caps how fast the whole VM downloads from storage, in megabytes
 	// (1,000,000 bytes) per second. 0 means no cap.
 	DownloadLimitMBPerSec int
+	// GitHubURLFile keeps GitHub's results address that the job hook gave, so a server started
+	// again in the middle of the job forwards to the same address. The agent sets it in
+	// GitHubURLFileEnv and removes the file when a job starts.
+	GitHubURLFile string
 	// DropsFile is where Docker cache saves that were given up are noted. See drops.
 	DropsFile string
 }
+
+// GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
+const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
 
 type server struct {
 	opts   Options
@@ -163,8 +171,17 @@ func newHandler(opts Options) http.Handler {
 	if opts.DownloadLimitMBPerSec > 0 {
 		s.limit = rate.NewLimiter(rate.Limit(opts.DownloadLimitMBPerSec)*1e6, limitChunk)
 	}
+	// A server started again in the middle of a job takes up GitHub's address where the last one left it.
+	if data, err := os.ReadFile(opts.GitHubURLFile); opts.GitHubURLFile != "" && err == nil {
+		if u, err := url.Parse(strings.TrimSpace(string(data))); err == nil && s.githubAddress(u) {
+			s.githubURL.Store(u)
+			log.Logger().Infof("transparent cache: forwarding to GitHub's address from before the restart: %s", u)
+		}
+	}
 
 	mux := http.NewServeMux()
+	// The agent asks this to see that the server still answers.
+	mux.HandleFunc("GET /_warpbuild/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
 	if opts.ForwardOnly {
 		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
@@ -250,7 +267,11 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The first caller wins: the hook runs before any step of the job.
-	s.githubURL.CompareAndSwap(nil, u)
+	if s.githubURL.CompareAndSwap(nil, u) && s.opts.GitHubURLFile != "" {
+		if err := os.WriteFile(s.opts.GitHubURLFile, []byte(u.String()), 0o600); err != nil {
+			log.Logger().Warnf("transparent cache: GitHub's address not kept for a restart: %v", err)
+		}
+	}
 	fmt.Fprintln(w, "ok")
 }
 

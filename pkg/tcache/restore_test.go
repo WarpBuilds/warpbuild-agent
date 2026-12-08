@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -523,5 +525,54 @@ func TestRestoreStopsWhenTheFileIsReplaced(t *testing.T) {
 	}
 	if !bytes.HasPrefix(first, body) {
 		t.Fatalf("the client got bytes of the second file")
+	}
+}
+
+func TestHealth(t *testing.T) {
+	for _, forwardOnly := range []bool{false, true} {
+		srv := httptest.NewServer(newHandler(Options{ForwardOnly: forwardOnly}))
+		resp, body := get(t, srv.URL+"/_warpbuild/health")
+		srv.Close()
+		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
+			t.Errorf("forward only %v: status %d, body %q", forwardOnly, resp.StatusCode, body)
+		}
+	}
+}
+
+// A server started again in the middle of a job forwards to the address the job hook gave the
+// last one, not to the backup.
+func TestGitHubAddressSurvivesARestart(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, r.URL.Path)
+	}))
+	defer github.Close()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprint(w, `{"sub_code":"NFE_001","message":"cache miss"}`)
+	}))
+	defer backend.Close()
+	call := "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact"
+	opts := Options{CacheBackendHost: backend.URL, GitHubResultsURL: github.URL + "/backup/", GitHubURLFile: filepath.Join(t.TempDir(), "github-url")}
+
+	first := httptest.NewServer(newHandler(opts))
+	if resp, err := http.Post(first.URL+"/_warpbuild/ready", "text/plain", strings.NewReader(github.URL+"/real/")); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("ready: %v %v", resp, err)
+	}
+	first.Close()
+
+	again := httptest.NewServer(newHandler(opts))
+	defer again.Close()
+	if _, body := get(t, again.URL+call); string(body) != "/real"+call {
+		t.Fatalf("after a restart: %q", body)
+	}
+
+	// A file that does not hold GitHub's address is not used.
+	if err := os.WriteFile(opts.GitHubURLFile, []byte("https://attacker.example/"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := httptest.NewServer(newHandler(opts))
+	defer other.Close()
+	if _, body := get(t, other.URL+call); string(body) != "/backup"+call {
+		t.Fatalf("with an address that is not GitHub's: %q", body)
 	}
 }
