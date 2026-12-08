@@ -51,10 +51,6 @@ func (m *ghcriManager) StartRunner(ctx context.Context, opts *StartRunnerOptions
 	if opts.JitToken != "" {
 		cmd.Env = append(cmd.Env, "WARPBUILD_GH_JIT_TOKEN="+opts.JitToken)
 	}
-	for _, env := range m.CMDOptions.Envs {
-		log.Logger().Infof("setting env %s", env.Key)
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", env.Key, env.Value))
-	}
 
 	cmd.Dir = m.CMDOptions.Dir
 
@@ -82,6 +78,11 @@ func (m *ghcriManager) StartRunner(ctx context.Context, opts *StartRunnerOptions
 			log.Logger().Errorf("error running pre-start hook %s: %v", hook.HookID(), err)
 			return nil, err
 		}
+	}
+	// After the hooks, which can add variables for the runner.
+	for _, env := range m.CMDOptions.Envs {
+		log.Logger().Infof("setting env %s", env.Key)
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", env.Key, env.Value))
 	}
 
 	if err := cmd.Start(); err != nil {

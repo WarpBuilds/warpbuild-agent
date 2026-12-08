@@ -51,6 +51,8 @@ type Options struct {
 	// again in the middle of the job forwards to the same address. The agent sets it in
 	// GitHubURLFileEnv and removes the file when a job starts.
 	GitHubURLFile string
+	// DropsFile is where Docker cache saves that were given up are noted. See drops.
+	DropsFile string
 }
 
 // GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
@@ -63,6 +65,7 @@ type server struct {
 	entries  sync.Map // upload id -> *entry
 	entryIDs sync.Map // key + version -> upload id
 	saved    atomic.Int64
+	drops    *drops
 
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // see downloadSlots
@@ -160,7 +163,7 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
