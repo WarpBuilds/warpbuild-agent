@@ -3,19 +3,21 @@ package buildcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
 )
 
 type gateTest struct {
-	console   *console
+	reports   *reports
 	disk      *fakeDisk
 	statsPath string
 	stats     *counters
@@ -28,7 +30,7 @@ func newGateTest(t *testing.T, disk *fakeDisk) *gateTest {
 	if disk.dir == "" {
 		disk.dir = filepath.Join(t.TempDir(), "mnt")
 	}
-	gt := &gateTest{console: newConsole(t), disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{}}
+	gt := &gateTest{reports: &reports{}, disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{}}
 	gt.restart(t)
 
 	return gt
@@ -41,129 +43,139 @@ func (gt *gateTest) restart(t *testing.T) {
 		t.Fatal(err)
 	}
 	gt.stats = stats
-	gt.gate = newGate(context.Background(), gt.disk, stats, filepath.Join(gt.disk.dir, storeDir), gt.console.path, gt.logs)
+	gt.gate = newGate(t.Context(), gt.disk, stats, filepath.Join(gt.disk.dir, storeDir), gt.reports.send, gt.logs)
 }
 
 func TestAttachOnce(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
 
-	var wg sync.WaitGroup
-	stores := make([]*store.Store, 20)
-	errs := make([]error, 20)
-	for i := range stores {
-		wg.Go(func() { stores[i], errs[i] = gt.gate.Store(context.Background()) })
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if mounts, _ := gt.disk.count(); mounts == 1 {
-			break
+		var wg sync.WaitGroup
+		stores := make([]*store.Store, 20)
+		errs := make([]error, 20)
+		for i := range stores {
+			wg.Go(func() { stores[i], errs[i] = gt.gate.Store(t.Context()) })
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the attach never reached the disk")
+		synctest.Wait()
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("%d mounts while the disk is awaited", mounts)
 		}
-	}
-	time.Sleep(20 * time.Millisecond)
-	close(gt.disk.release)
-	wg.Wait()
+		time.Sleep(20 * time.Millisecond)
+		close(gt.disk.release)
+		wg.Wait()
 
-	for i := range stores {
-		if errs[i] != nil || stores[i] == nil || stores[i] != stores[0] {
-			t.Fatalf("call %d: %v, %v", i, stores[i], errs[i])
+		for i := range stores {
+			if errs[i] != nil || stores[i] == nil || stores[i] != stores[0] {
+				t.Fatalf("call %d: %v, %v", i, stores[i], errs[i])
+			}
 		}
-	}
-	if mounts, _ := gt.disk.count(); mounts != 1 {
-		t.Fatalf("%d mounts", mounts)
-	}
-	s, err := readStats(gt.statsPath)
-	if err != nil || !s.Attached || s.AttachMS < 20 || s.AttachError != "" {
-		t.Fatalf("stats after the attach = %+v, %v", s, err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if n := len(gt.console.stats(t)); n != 0 {
-		t.Fatalf("an attach that worked sent %d stats before the job ended", n)
-	}
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("%d mounts", mounts)
+		}
+		s, err := readStats(gt.statsPath)
+		if err != nil || !s.Attached || s.AttachMS != 20 || s.AttachError != "" {
+			t.Fatalf("stats after the attach = %+v, %v", s, err)
+		}
+		synctest.Wait()
+		if n := len(gt.reports.all()); n != 0 {
+			t.Fatalf("an attach that worked sent %d stats before the job ended", n)
+		}
+	})
 }
 
 func TestNothingIsMountedBeforeTheFirstCall(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{})
-	time.Sleep(50 * time.Millisecond)
-	if mounts, _ := gt.disk.count(); mounts != 0 {
-		t.Fatalf("%d mounts before any call", mounts)
-	}
-	if s, err := readStats(gt.statsPath); err != nil || !s.idle() {
-		t.Fatalf("stats before any call = %+v, %v; want nothing to report", s, err)
-	}
-	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
-		t.Fatalf("Store = %v, %v", st, err)
-	}
-	if mounts, _ := gt.disk.count(); mounts != 1 {
-		t.Fatalf("%d mounts after the first call", mounts)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{})
+		synctest.Wait()
+		if mounts, _ := gt.disk.count(); mounts != 0 {
+			t.Fatalf("%d mounts before any call", mounts)
+		}
+		if s, err := readStats(gt.statsPath); err != nil || !s.idle() {
+			t.Fatalf("stats before any call = %+v, %v; want nothing to report", s, err)
+		}
+		if st, err := gt.gate.Store(t.Context()); err != nil || st == nil {
+			t.Fatalf("Store = %v, %v", st, err)
+		}
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("%d mounts after the first call", mounts)
+		}
+	})
 }
 
 func TestAFailedAttachIsKept(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{err: errors.New("not the cache disk")})
-	for range 3 {
-		if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
-			t.Fatalf("Store = %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{err: errors.New("not the cache disk")})
+		for range 3 {
+			if _, err := gt.gate.Store(t.Context()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
+				t.Fatalf("Store = %v", err)
+			}
 		}
-	}
-	if mounts, _ := gt.disk.count(); mounts != 1 {
-		t.Fatalf("a failed mount was tried again: %d mounts", mounts)
-	}
-	if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "not the cache disk") {
-		t.Fatalf("stats = %+v", s)
-	}
-	if sent := gt.console.waitStats(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "not the cache disk") {
-		t.Fatalf("stats sent at the failure = %+v", sent[0])
-	}
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("a failed mount was tried again: %d mounts", mounts)
+		}
+		if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "not the cache disk") {
+			t.Fatalf("stats = %+v", s)
+		}
+		synctest.Wait()
+		if sent := gt.reports.all(); len(sent) != 1 || sent[0].Attached || !strings.Contains(sent[0].AttachError, "not the cache disk") {
+			t.Fatalf("stats sent at the failure = %+v", sent)
+		}
 
-	gt.restart(t)
-	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
-		t.Fatalf("after a restart, Store = %v", err)
-	}
-	if mounts, _ := gt.disk.count(); mounts != 1 {
-		t.Fatalf("a restarted cache serve mounted again: %d mounts", mounts)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if n := len(gt.console.stats(t)); n != 1 {
-		t.Fatalf("a restarted cache serve sent the failure again: %d sends", n)
-	}
+		gt.restart(t)
+		if _, err := gt.gate.Store(t.Context()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
+			t.Fatalf("after a restart, Store = %v", err)
+		}
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("a restarted cache serve mounted again: %d mounts", mounts)
+		}
+		synctest.Wait()
+		if n := len(gt.reports.all()); n != 1 {
+			t.Fatalf("a restarted cache serve sent the failure again: %d sends", n)
+		}
+	})
 }
 
 func TestAttachGivesUp(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
-	gt.gate.deviceWait = 100 * time.Millisecond
-	_, err := gt.gate.Store(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "no new disk appeared") {
-		t.Fatalf("Store = %v", err)
-	}
-	if _, err2 := gt.gate.Store(context.Background()); err2 == nil || err2.Error() != err.Error() {
-		t.Fatalf("a second call = %v", err2)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
+		started := time.Now()
+		_, err := gt.gate.Store(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "no new disk appeared") {
+			t.Fatalf("Store = %v", err)
+		}
+		if waited := time.Since(started); waited != deviceWait {
+			t.Fatalf("gave up after %s, want %s", waited, deviceWait)
+		}
+		if _, err2 := gt.gate.Store(t.Context()); err2 == nil || err2.Error() != err.Error() {
+			t.Fatalf("a second call = %v", err2)
+		}
+	})
 }
 
 func TestCallerStopsWaiting(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := gt.gate.Store(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Store = %v", err)
-	}
-	close(gt.disk.release)
-	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
-		t.Fatalf("after the attach: %v, %v", st, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := gt.gate.Store(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Store = %v", err)
+		}
+		close(gt.disk.release)
+		if st, err := gt.gate.Store(t.Context()); err != nil || st == nil {
+			t.Fatalf("after the attach: %v, %v", st, err)
+		}
+	})
 }
 
 func TestRestartKeepsTheMountedDisk(t *testing.T) {
 	gt := newGateTest(t, &fakeDisk{})
-	if _, err := gt.gate.Store(context.Background()); err != nil {
+	if _, err := gt.gate.Store(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := readStats(gt.statsPath)
 
 	gt.restart(t)
-	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
+	if st, err := gt.gate.Store(t.Context()); err != nil || st == nil {
 		t.Fatalf("after a restart: %v, %v", st, err)
 	}
 	if mounts, _ := gt.disk.count(); mounts != 1 {
@@ -174,10 +186,54 @@ func TestRestartKeepsTheMountedDisk(t *testing.T) {
 	}
 }
 
+func TestARestartReusesAMountedDisk(t *testing.T) {
+	for name, recorded := range map[string]string{
+		"unfinished attach": unfinished,
+		"failed attach":     "the cache disk is not attached: mkdir /mnt/warpbuild-cache/bazel: permission denied",
+		"failed disk":       "the cache disk failed: read /mnt/warpbuild-cache/bazel/cas/ab/abc: input/output error",
+	} {
+		for _, mounted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, mounted %v", name, mounted), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					gt := newGateTest(t, &fakeDisk{mounted: mounted})
+					before := Stats{AttachMS: 700, AttachError: recorded}
+					if err := writeStats(gt.statsPath, before); err != nil {
+						t.Fatal(err)
+					}
+					gt.restart(t)
+
+					st, err := gt.gate.Store(t.Context())
+					synctest.Wait()
+
+					reuses := mounted && recorded == unfinished
+					want := before
+					if reuses {
+						want.Attached, want.AttachError = true, ""
+					}
+					switch after, _ := readStats(gt.statsPath); {
+					case reuses && (err != nil || st == nil):
+						t.Fatalf("a restart did not reuse the disk left mounted mid-attach: %v", err)
+					case !reuses && (err == nil || err.Error() != recorded):
+						t.Fatalf("Store = %v, want the recorded failure to stand", err)
+					case after != want:
+						t.Fatalf("stats after the restart = %+v, want %+v", after, want)
+					}
+					if mounts, _ := gt.disk.count(); mounts != 0 {
+						t.Fatalf("a restart mounted the disk: %d mounts", mounts)
+					}
+					if sent := gt.reports.all(); len(sent) != 0 {
+						t.Fatalf("a restart sent %+v", sent)
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestStoppingFailsLaterCalls(t *testing.T) {
 	gt := newGateTest(t, &fakeDisk{})
 	gt.gate.wait(time.Second)
-	if _, err := gt.gate.Store(context.Background()); err == nil {
+	if _, err := gt.gate.Store(t.Context()); err == nil {
 		t.Fatal("a call after the stop got a store")
 	}
 	if mounts, _ := gt.disk.count(); mounts != 0 {
@@ -186,30 +242,28 @@ func TestStoppingFailsLaterCalls(t *testing.T) {
 }
 
 func TestAnAttachInProgressCounts(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
-	done := make(chan error, 1)
-	go func() {
-		_, err := gt.gate.Store(context.Background())
-		done <- err
-	}()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if mounts, _ := gt.disk.count(); mounts == 1 {
-			break
+	synctest.Test(t, func(t *testing.T) {
+		gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
+		done := make(chan error, 1)
+		go func() {
+			_, err := gt.gate.Store(t.Context())
+			done <- err
+		}()
+		synctest.Wait()
+		if mounts, _ := gt.disk.count(); mounts != 1 {
+			t.Fatalf("the attach never reached the disk: %d mounts", mounts)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the attach never reached the disk")
+		if s, _ := readStats(gt.statsPath); s.idle() || s.AttachError != unfinished {
+			t.Fatalf("stats during the attach = %+v", s)
 		}
-	}
-	if s, _ := readStats(gt.statsPath); s.idle() || s.AttachError != errUnfinished.Error() {
-		t.Fatalf("stats during the attach = %+v", s)
-	}
-	close(gt.disk.release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if s, _ := readStats(gt.statsPath); !s.Attached || s.AttachError != "" {
-		t.Fatalf("stats after the attach = %+v", s)
-	}
+		close(gt.disk.release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := readStats(gt.statsPath); !s.Attached || s.AttachError != "" {
+			t.Fatalf("stats after the attach = %+v", s)
+		}
+	})
 }
 
 func TestIdle(t *testing.T) {
@@ -247,7 +301,7 @@ func TestUsed(t *testing.T) {
 
 func TestADiskFailureIsRecorded(t *testing.T) {
 	gt := newGateTest(t, &fakeDisk{})
-	st, err := gt.gate.Store(context.Background())
+	st, err := gt.gate.Store(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +317,7 @@ func TestADiskFailureIsRecorded(t *testing.T) {
 		t.Fatalf("logs:\n%s", gt.logs)
 	}
 	gt.restart(t)
-	if _, err := gt.gate.Store(context.Background()); err == nil || err.Error() != want {
+	if _, err := gt.gate.Store(t.Context()); err == nil || err.Error() != want {
 		t.Fatalf("after a restart, Store = %v", err)
 	}
 }

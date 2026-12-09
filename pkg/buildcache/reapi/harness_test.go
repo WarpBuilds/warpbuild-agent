@@ -1,17 +1,17 @@
 package reapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
-	"strconv"
 	"sync/atomic"
 	"testing"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"github.com/klauspost/compress/zstd"
 	bspb "google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -19,6 +19,11 @@ import (
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/digest"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
+)
+
+const (
+	readMethod  = "/google.bytestream.ByteStream/Read"
+	writeMethod = "/google.bytestream.ByteStream/Write"
 )
 
 type disk struct {
@@ -52,12 +57,12 @@ type client struct {
 	bs   bspb.ByteStreamClient
 }
 
-func serve(t *testing.T, d Disk) (*recorder, string) {
+func serve(t *testing.T, d Disk, opts ...grpc.ServerOption) (*recorder, string) {
 	t.Helper()
 	stats := &recorder{}
-	g := New(d, stats).GRPC()
+	g := New(d, stats).GRPC(opts...)
 	var lc net.ListenConfig
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,14 +72,14 @@ func serve(t *testing.T, d Disk) (*recorder, string) {
 	return stats, ln.Addr().String()
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T, opts ...grpc.ServerOption) *harness {
 	t.Helper()
 	root := t.TempDir()
 	st, err := store.Open(root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats, addr := serve(t, disk{st: st})
+	stats, addr := serve(t, disk{st: st}, opts...)
 
 	return &harness{t: t, root: root, store: st, stats: stats, addr: addr}
 }
@@ -95,6 +100,23 @@ func dial(t *testing.T, addr string) *client {
 
 func (h *harness) client() *client { return dial(h.t, h.addr) }
 
+// The returned channel gets a value each time a handler of method returns, if it has room.
+func returned(method string) (grpc.ServerOption, <-chan struct{}) {
+	done := make(chan struct{}, 1)
+	opt := grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		err := handler(srv, ss)
+		if info.FullMethod == method {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	})
+
+	return opt, done
+}
+
 func pd(d digest.Digest) *repb.Digest { return toProto(d) }
 
 func (c *client) upload(t *testing.T, blobs ...[]byte) []digest.Digest {
@@ -106,7 +128,7 @@ func (c *client) upload(t *testing.T, blobs ...[]byte) []digest.Digest {
 		ds = append(ds, d)
 		req.Requests = append(req.Requests, &repb.BatchUpdateBlobsRequest_Request{Digest: pd(d), Data: b})
 	}
-	resp, err := c.cas.BatchUpdateBlobs(context.Background(), req)
+	resp, err := c.cas.BatchUpdateBlobs(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,14 +151,44 @@ func marshal(t *testing.T, m proto.Message) []byte {
 	return b
 }
 
-func randomBytes(t *testing.T, n int) []byte {
-	t.Helper()
+func randomBytes(n int) []byte {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
+	rand.Read(b)
+
+	return b
+}
+
+// Bazel streams zstd with the default level, so its frames name no size and a 2 MiB window.
+func compress(t *testing.T, data []byte, opts ...zstd.EOption) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := zstd.NewWriter(&buf, append([]zstd.EOption{zstd.WithWindowSize(2 << 20)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	return b
+	return buf.Bytes()
+}
+
+func decompress(t *testing.T, data []byte) []byte {
+	t.Helper()
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	out, err := dec.DecodeAll(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out
 }
 
 func write(ctx context.Context, c *client, name string, data []byte, piece int) (*bspb.WriteResponse, error) {
@@ -176,24 +228,20 @@ func read(ctx context.Context, c *client, name string, off, limit int64) ([]byte
 			return out, nil
 		}
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		out = append(out, resp.Data...)
 	}
 }
 
-func itoa(n int64) string { return strconv.FormatInt(n, 10) }
-
-func newUUID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func blobName(d digest.Digest) string {
-	return "my-instance/blobs/" + d.HashString() + "/" + itoa(d.Size)
-}
+func blobName(d digest.Digest) string { return "my-instance/blobs/" + d.String() }
 
 func uploadName(d digest.Digest) string {
-	return "my-instance/uploads/" + newUUID() + "/blobs/" + d.HashString() + "/" + itoa(d.Size)
+	return "my-instance/uploads/" + rand.Text() + "/blobs/" + d.String()
+}
+
+func zstdName(d digest.Digest) string { return "my-instance/compressed-blobs/zstd/" + d.String() }
+
+func zstdUploadName(d digest.Digest) string {
+	return "my-instance/uploads/" + rand.Text() + "/compressed-blobs/zstd/" + d.String()
 }

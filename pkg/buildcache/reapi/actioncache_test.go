@@ -1,7 +1,6 @@
 package reapi
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,7 +48,7 @@ func (h *harness) used(kind string, d digest.Digest) bool {
 func TestCompleteness(t *testing.T) {
 	h := newHarness(t)
 	c := h.client()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	out := []byte("an output file")
 	inRoot, inChild := []byte("lib/a.h"), []byte("lib/sub/b.h")
@@ -117,7 +116,7 @@ func TestCompleteness(t *testing.T) {
 func TestHitTouchesTheResultAndItsBlobs(t *testing.T) {
 	h := newHarness(t)
 	c := h.client()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	out, stdout, leaf := []byte("out"), []byte("stdout"), []byte("deep file")
 	sub := marshal(t, &repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: pd(digest.Of(leaf))}}})
@@ -166,7 +165,7 @@ func TestHitTouchesTheResultAndItsBlobs(t *testing.T) {
 func TestCompletenessWalksRootDirectories(t *testing.T) {
 	h := newHarness(t)
 	c := h.client()
-	ctx := context.Background()
+	ctx := t.Context()
 	leaf := []byte("deep file")
 	sub := marshal(t, &repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: pd(digest.Of(leaf))}}})
 	root := marshal(t, &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d", Digest: pd(digest.Of(sub))}}})
@@ -183,5 +182,35 @@ func TestCompletenessWalksRootDirectories(t *testing.T) {
 	h.remove(digest.Of(sub))
 	if _, err := c.ac.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: req.ActionDigest}); status.Code(err) != codes.NotFound {
 		t.Fatalf("a result whose subdirectory is gone: %v", err)
+	}
+}
+
+func TestBadDigestsInAResult(t *testing.T) {
+	h := newHarness(t)
+	c := h.client()
+	ctx := t.Context()
+	out := c.upload(t, []byte("out"))[0]
+	bad := &repb.Digest{Hash: "abc", SizeBytes: 1}
+	sub := marshal(t, &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d", Digest: bad}}})
+	c.upload(t, sub)
+	for name, result := range map[string]*repb.ActionResult{
+		"an output file": {OutputFiles: []*repb.OutputFile{{Path: "out", Digest: bad}}},
+		"stderr":         {OutputFiles: []*repb.OutputFile{{Path: "out", Digest: pd(out)}}, StderrDigest: bad},
+		"a tree":         {OutputDirectories: []*repb.OutputDirectory{{Path: "o", TreeDigest: bad}}},
+		"a subdirectory": {OutputDirectories: []*repb.OutputDirectory{{Path: "o", RootDirectoryDigest: pd(digest.Of(sub))}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			action := digest.Of([]byte(name))
+			_, err := c.ac.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{ActionDigest: pd(action), ActionResult: result})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("UpdateActionResult = %v", err)
+			}
+			if err := h.store.PutAction(action, marshal(t, result)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.ac.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: pd(action)}); status.Code(err) != codes.NotFound {
+				t.Fatalf("GetActionResult = %v", err)
+			}
+		})
 	}
 }

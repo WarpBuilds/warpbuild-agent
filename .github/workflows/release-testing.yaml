@@ -11,6 +11,7 @@ on:
       - o11y-export-2
       - macsandboxes
       - feat/telemetry-export-interval
+      - feat/telemetry-backend-template
       - agent-bazel-cache-m1
 
 env:

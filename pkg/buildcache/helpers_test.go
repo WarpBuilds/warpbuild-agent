@@ -2,13 +2,12 @@ package buildcache
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 )
 
@@ -35,51 +34,29 @@ func (l *logs) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
-type console struct{ path string }
-
-func newConsole(t *testing.T) *console {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "ttyS0")
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	return &console{path: path}
+type reports struct {
+	mu   sync.Mutex
+	sent []Stats
+	fail int
 }
 
-func (c *console) stats(t *testing.T) []Stats {
-	t.Helper()
-	b, err := os.ReadFile(c.path)
-	if err != nil {
-		t.Fatal(err)
+func (r *reports) send(s Stats) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fail > 0 {
+		r.fail--
+		return errors.New("the console is gone")
 	}
-	lines := strings.Split(string(b), "\n")
-	var out []Stats
-	for _, line := range lines[:len(lines)-1] {
-		rest, ok := strings.CutPrefix(line, statsLine)
-		if !ok {
-			t.Fatalf("a console line that isn't stats: %q", line)
-		}
-		var s Stats
-		if err := json.Unmarshal([]byte(rest), &s); err != nil {
-			t.Fatalf("a stats line that isn't JSON: %q", line)
-		}
-		out = append(out, s)
-	}
+	r.sent = append(r.sent, s)
 
-	return out
+	return nil
 }
 
-func (c *console) waitStats(t *testing.T, n int) []Stats {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if s := c.stats(t); len(s) >= n {
-			return s
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d stats on the console, want %d", len(c.stats(t)), n)
-		}
-	}
+func (r *reports) all() []Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.sent)
 }
 
 type fakeDisk struct {
@@ -89,10 +66,12 @@ type fakeDisk struct {
 	full       float64
 	unmountErr error
 
-	mu       sync.Mutex
-	mounted  bool
-	mounts   int
-	unmounts int
+	mu              sync.Mutex
+	mounted         bool
+	mounts          int
+	unmounts        int
+	unmountCtxErr   error
+	unmountDeadline time.Time
 }
 
 func (d *fakeDisk) Mounted() (bool, error) {
@@ -128,9 +107,11 @@ func (d *fakeDisk) Mount(ctx context.Context) error {
 
 func (d *fakeDisk) Usage() (float64, error) { return d.full, nil }
 
-func (d *fakeDisk) Unmount() error {
+func (d *fakeDisk) Unmount(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.unmountCtxErr = ctx.Err()
+	d.unmountDeadline, _ = ctx.Deadline()
 	if !d.mounted {
 		return nil
 	}

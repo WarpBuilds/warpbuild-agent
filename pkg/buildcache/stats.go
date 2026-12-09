@@ -52,21 +52,21 @@ func writeStats(path string, s Stats) error {
 		return err
 	}
 
-	return writeAtomic(path, b, 0o644)
+	return writeAtomic(path, b)
 }
 
-func writeAtomic(path string, b []byte, mode os.FileMode) error {
+func writeAtomic(path string, b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(f.Name(), mode)
 	}
 	if err != nil {
 		return err
@@ -104,11 +104,8 @@ func (c *counters) Miss()         { c.update(func(s *Stats) { s.Misses++ }) }
 func (c *counters) Read(n int64)  { c.update(func(s *Stats) { s.BytesRead += n }) }
 func (c *counters) Wrote(n int64) { c.update(func(s *Stats) { s.BytesWritten += n }) }
 
-// Recorded when an attach starts, so a job stopped mid-attach still reports one.
-var errUnfinished = errors.New("the cache disk is not attached: the attach did not finish")
-
 func (c *counters) attaching() {
-	c.update(func(s *Stats) { s.AttachError = errUnfinished.Error() })
+	c.update(func(s *Stats) { s.AttachError = unfinished })
 }
 
 func (c *counters) attached(took time.Duration, err error) {

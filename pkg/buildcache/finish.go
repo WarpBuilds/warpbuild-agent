@@ -16,131 +16,138 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
 
-// sandboxd kills a guest that takes over 45s to power off, and a killed VM saves no disk at all.
-const (
-	finishBudget = 25 * time.Second
-	serveStop    = 5 * time.Second
-	trimBudget   = 20 * time.Second
-	afterTrim    = 5 * time.Second
+type trimFunc func(ctx context.Context, root string, cutoff time.Time) (deleted int64, err error)
 
-	blockBegin = "# BEGIN warpbuild bazel cache"
-	blockEnd   = "# END warpbuild bazel cache"
-)
-
-func Finish(ctx context.Context, opts Options, logger log.ILogger) error {
-	return finish(ctx, opts, opts.disk(), store.Trim, logger)
+type finisher struct {
+	opts   Options
+	disk   cacheDisk
+	trim   trimFunc
+	report func(Stats) error
+	log    log.ILogger
 }
 
-type trimFunc func(ctx context.Context, root string, cutoff time.Time) (deleted int64, finished bool, err error)
+func Finish(ctx context.Context, opts Options, logger log.ILogger) error {
+	servePID, _ := strconv.Atoi(os.Getenv("MAINPID"))
+	f := finisher{opts: opts, disk: opts.disk(), trim: store.Trim, report: opts.report, log: logger}
 
-func finish(ctx context.Context, opts Options, disk Disk, trimCache trimFunc, logger log.ILogger) error {
-	ctx, cancel := context.WithTimeout(ctx, finishBudget)
+	return f.finish(ctx, servePID, os.Getenv("SERVICE_RESULT"))
+}
+
+func (f finisher) finish(stop context.Context, servePID int, serveResult string) error {
+	// A stop only cuts the trim short; the other steps are cleanup and run within the budget.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(stop), finishBudget)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	// ExecStop runs while cache serve still runs. systemd skips it when serve crashes, so the second branch is only a guard.
-	if pid, ok := parsePID(os.Getenv("MAINPID")); ok {
-		if err := stopProcess(pid, serveStop); err != nil {
-			logger.Warnf("%v", err)
+	if servePID > 0 {
+		if err := stopProcess(ctx, servePID, serveStop); err != nil {
+			f.log.Warnf("%v", err)
 		}
-	} else if result := os.Getenv("SERVICE_RESULT"); result != "" && result != "success" {
-		logger.Infof("cache serve exited (%s); leaving the disk mounted for its restart", result)
+	} else if serveResult != "" && serveResult != "success" {
+		f.log.Infof("cache serve exited (%s); leaving the disk mounted for its restart", serveResult)
 		return nil
 	}
-	if err := removeBlock(opts.Bazelrc); err != nil {
-		logger.Warnf("remove the cache from %s: %v", opts.Bazelrc, err)
+	if err := removeBlock(f.opts.Bazelrc); err != nil {
+		f.log.Warnf("remove the cache from %s: %v", f.opts.Bazelrc, err)
 	}
 
-	statsPath := filepath.Join(opts.RunDir, statsFile)
+	statsPath := filepath.Join(f.opts.RunDir, statsFile)
 	stats, err := readStats(statsPath)
 	if err != nil {
-		logger.Warnf("read the stats: %v", err)
+		f.log.Warnf("read the stats: %v", err)
 	}
-	if stats.Writer, err = writer(opts.EnvFile); err != nil {
-		logger.Warnf("read %s: %v", opts.EnvFile, err)
-	}
-	root := filepath.Join(opts.MountDir, storeDir)
-	info, err := os.Stat(root)
-	trim := err == nil && info.IsDir() && stats.Writer
-	if trim && stats.AttachError != "" {
-		logger.Warnf("not trimming: %s", stats.AttachError)
-		trim = false
-	}
-	if trim && !stats.used() {
-		logger.Infof("not trimming: the job made no cache calls, so its disk is not saved")
-		trim = false
-	}
+	stats.Writer = f.opts.Writer
+	root := filepath.Join(f.opts.MountDir, storeDir)
+	trim := f.trimmable(stats, root)
 	if trim {
-		full, err := disk.Usage()
+		full, err := f.disk.Usage()
 		if err != nil {
-			logger.Warnf("read how full the cache disk is: %v", err)
+			f.log.Warnf("read how full the cache disk is: %v", err)
 		}
 		stats.TrimDays = trimDays(full)
 	}
-
-	send := func() bool { return false }
-	if stats.idle() {
-		logger.Infof("the cache was not used; no stats to report")
-	} else {
-		send = func() bool {
-			if err := report(opts.Console, stats); err != nil {
-				logger.Warnf("report the stats: %v", err)
-				return false
-			}
-			return true
-		}
-	}
-	sent := send()
-
+	sent := f.send(stats)
 	if trim {
-		started := time.Now()
-		end := started.Add(trimBudget)
-		if deadline, ok := ctx.Deadline(); ok && deadline.Add(-afterTrim).Before(end) {
-			end = deadline.Add(-afterTrim)
-		}
-		trimCtx, cancelTrim := context.WithDeadline(ctx, end)
-		n, finished, err := trimCache(trimCtx, root, started.Add(-time.Duration(stats.TrimDays)*24*time.Hour))
+		trimCtx, cancelTrim := context.WithDeadline(stop, deadline.Add(-afterTrim))
+		n, err := f.trimUnused(trimCtx, root, stats.TrimDays)
 		cancelTrim()
-		took := time.Since(started).Round(time.Millisecond)
-		switch {
-		case errors.Is(err, store.ErrDiskFailed):
-			logger.Errorf("trimmed %d entries, then %v", n, err)
-			stats.AttachError = err.Error()
-		case err != nil:
-			logger.Warnf("trim: %v", err)
-		case !finished:
-			logger.Infof("trimmed %d entries unused for %d days in %s, then stopped; a later job trims the rest", n, stats.TrimDays, took)
-		default:
-			logger.Infof("trimmed %d entries unused for %d days in %s", n, stats.TrimDays, took)
-		}
 		stats.EntriesTrimmed += n
+		if errors.Is(err, store.ErrDiskFailed) {
+			stats.AttachError = err.Error()
+		}
 		if n > 0 || !sent || stats.AttachError != "" {
-			send()
+			f.send(stats)
 		}
 	}
 	if err := writeStats(statsPath, stats); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		logger.Warnf("write the stats: %v", err)
+		f.log.Warnf("write the stats: %v", err)
+	}
+	// A spent budget does not skip the unmount: it gets what is left, and at least afterTrim.
+	unmountCtx, cancelUnmount := context.WithTimeout(context.WithoutCancel(ctx), max(afterTrim, time.Until(deadline)))
+	defer cancelUnmount()
+
+	return f.disk.Unmount(unmountCtx)
+}
+
+func (f finisher) trimmable(s Stats, root string) bool {
+	if info, err := os.Stat(root); err != nil || !info.IsDir() || !s.Writer {
+		return false
+	}
+	if s.AttachError != "" {
+		f.log.Warnf("not trimming: %s", s.AttachError)
+		return false
+	}
+	if !s.used() {
+		f.log.Infof("not trimming: the job made no cache calls, so its disk is not saved")
+		return false
 	}
 
-	return disk.Unmount()
+	return true
+}
+
+func (f finisher) send(s Stats) bool {
+	if s.idle() {
+		f.log.Infof("the cache was not used; no stats to report")
+		return false
+	}
+	if err := f.report(s); err != nil {
+		f.log.Warnf("report the stats: %v", err)
+		return false
+	}
+
+	return true
+}
+
+func (f finisher) trimUnused(ctx context.Context, root string, days int64) (int64, error) {
+	started := time.Now()
+	n, err := f.trim(ctx, root, started.Add(-time.Duration(days)*24*time.Hour))
+	took := time.Since(started).Round(time.Millisecond)
+	switch {
+	case errors.Is(err, store.ErrDiskFailed):
+		f.log.Errorf("trimmed %d entries, then %v", n, err)
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		f.log.Infof("trimmed %d entries unused for %d days in %s, then stopped; a later job trims the rest", n, days, took)
+	case err != nil:
+		f.log.Warnf("trim: %v", err)
+	default:
+		f.log.Infof("trimmed %d entries unused for %d days in %s", n, days, took)
+	}
+
+	return n, err
 }
 
 func trimDays(full float64) int64 {
 	switch {
 	case full > 0.95:
-		return 1
+		return store.TrimDaysFull
 	case full > 0.85:
-		return 7
+		return store.TrimDaysNearlyFull
 	}
 
-	return 30
+	return store.TrimDays
 }
 
-func parsePID(s string) (int, bool) {
-	pid, err := strconv.Atoi(s)
-
-	return pid, err == nil && pid > 0
-}
-
-func stopProcess(pid int, wait time.Duration) error {
+func stopProcess(ctx context.Context, pid int, grace time.Duration) error {
 	p, err := os.FindProcess(pid)
 	if err != nil {
 		return err
@@ -151,31 +158,29 @@ func stopProcess(pid int, wait time.Duration) error {
 		}
 		return fmt.Errorf("stop cache serve (%d): %w", pid, err)
 	}
-	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if p.Signal(syscall.Signal(0)) != nil {
-			return nil
-		}
+	termCtx, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+	if exited(termCtx, p) {
+		return nil
 	}
 	_ = p.Kill()
+	exited(ctx, p)
 
-	return fmt.Errorf("cache serve (%d) did not stop within %s; killed it", pid, wait)
+	return fmt.Errorf("cache serve (%d) did not stop within %s; killed it", pid, grace)
 }
 
-func writer(path string) (bool, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k == "WRITE" {
-			return strings.Trim(v, `"'`) == "true", nil
+func exited(ctx context.Context, p *os.Process) bool {
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	for p.Signal(syscall.Signal(0)) == nil {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
 		}
 	}
 
-	return false, nil
+	return true
 }
 
 // A saved root disk would otherwise point the next job's Bazel at a dead port.
@@ -192,10 +197,9 @@ func removeBlock(path string) error {
 		return nil
 	}
 
-	return os.WriteFile(path, []byte(kept), 0o644)
+	return writeAtomic(path, []byte(kept))
 }
 
-// The block the setup script writes, so a restarted cache serve puts back what cache finish took out.
 func addBlock(path string, port int) error {
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -205,13 +209,13 @@ func addBlock(path string, port int) error {
 	if rc != "" && !strings.HasSuffix(rc, "\n") {
 		rc += "\n"
 	}
-	rc += fmt.Sprintf("%s\ncommon --remote_cache=grpc://127.0.0.1:%d\ncommon --experimental_remote_cache_eviction_retries=5\n%s\n",
-		blockBegin, port, blockEnd)
+	rc += fmt.Sprintf("%s\ncommon --remote_cache=grpc://%s:%d\ncommon --experimental_remote_cache_eviction_retries=5\n%s\n",
+		blockBegin, loopback, port, blockEnd)
 	if rc == string(b) {
 		return nil
 	}
 
-	return writeAtomic(path, []byte(rc), 0o644)
+	return writeAtomic(path, []byte(rc))
 }
 
 func withoutBlock(rc string) string {

@@ -2,8 +2,11 @@ package buildcache
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,34 +21,30 @@ import (
 )
 
 type served struct {
-	opts   Options
-	port   string
-	cancel context.CancelFunc
-	done   chan error
-	logs   *logs
+	opts    Options
+	port    string
+	reports chan Stats
+	cancel  context.CancelFunc
+	done    chan error
+	logs    *logs
 }
 
 func startServe(t *testing.T, opts Options) *served {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &served{opts: opts, cancel: cancel, done: make(chan error, 1), logs: &logs{}}
-	go func() { s.done <- serve(ctx, opts, dirDisk{dir: opts.MountDir}, s.logs) }()
-	t.Cleanup(func() { s.stop(t) })
-	const serving = "serving the Bazel cache on 127.0.0.1:"
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if _, port, ok := strings.Cut(s.logs.String(), serving); ok {
-			s.port = strings.SplitN(port, "\n", 2)[0]
-			break
-		}
-		select {
-		case err := <-s.done:
-			t.Fatalf("Serve returned %v\n%s", err, s.logs)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Serve never listened\n%s", s.logs)
-		}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &served{opts: opts, reports: make(chan Stats, 8), cancel: cancel, done: make(chan error, 1), logs: &logs{}}
+	report := func(st Stats) error {
+		s.reports <- st
+		return nil
 	}
+	srv, err := start(ctx, opts, dirDisk{dir: opts.MountDir}, report, s.logs)
+	if err != nil {
+		cancel()
+		t.Fatalf("start = %v\n%s", err, s.logs)
+	}
+	s.port = strconv.Itoa(srv.ln.Addr().(*net.TCPAddr).Port)
+	go func() { s.done <- srv.run(ctx) }()
+	t.Cleanup(func() { s.stop(t) })
 	if b, err := os.ReadFile(filepath.Join(opts.RunDir, portFile)); err != nil || string(b) != s.port+"\n" {
 		t.Fatalf("port file = %q, %v; Serve listens on %s", b, err, s.port)
 	}
@@ -85,26 +84,38 @@ func plainOptions(t *testing.T) Options {
 	t.Helper()
 	dir := t.TempDir()
 
-	return Options{RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path}
+	return Options{RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Bazelrc: filepath.Join(dir, "bazel.bazelrc")}
 }
 
 type dirDisk struct{ dir string }
 
 func (dirDisk) Mounted() (bool, error)        { return false, nil }
 func (d dirDisk) Mount(context.Context) error { return os.MkdirAll(d.dir, 0o755) }
-func (d dirDisk) Usage() (float64, error)     { return usage(d.dir) }
-func (dirDisk) Unmount() error                { return nil }
+func (dirDisk) Usage() (float64, error)       { return 0, nil }
+func (dirDisk) Unmount(context.Context) error { return nil }
+
+func rcBlock(port string) string {
+	return blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:" + port + "\ncommon --experimental_remote_cache_eviction_retries=5\n" + blockEnd + "\n"
+}
+
+func TestHostOptionsReadTheWriteFlagTheUnitSets(t *testing.T) {
+	for value, want := range map[string]bool{"true": true, "false": false, "": false, "yes": false} {
+		t.Setenv("WARPBUILD_BAZEL_CACHE_WRITE", value)
+		if got := HostOptions().Writer; got != want {
+			t.Errorf("WARPBUILD_BAZEL_CACHE_WRITE=%q: Writer = %v, want %v", value, got, want)
+		}
+	}
+}
 
 func TestServe(t *testing.T) {
 	opts := plainOptions(t)
 	s := startServe(t, opts)
 	caps, cas, ac := s.clients(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if _, err := caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("GetCapabilities = %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if _, err := os.Stat(opts.MountDir); !os.IsNotExist(err) {
 		t.Fatalf("the disk was mounted before any call: %v", err)
 	}
@@ -161,18 +172,15 @@ func TestServe(t *testing.T) {
 
 func TestServeAfterAFailedAttach(t *testing.T) {
 	opts := plainOptions(t)
+	opts.Writer = true
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	opts.MountDir = filepath.Join(file, "mnt")
-	opts.EnvFile = filepath.Join(t.TempDir(), "bazel-cache.env")
-	if err := os.WriteFile(opts.EnvFile, []byte("WRITE=true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	s := startServe(t, opts)
 	caps, cas, _ := s.clients(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	d := digest.Of([]byte("x"))
 	for range 2 {
 		_, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{{Hash: d.HashString(), SizeBytes: d.Size}}})
@@ -183,20 +191,23 @@ func TestServeAfterAFailedAttach(t *testing.T) {
 	if _, err := caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("GetCapabilities = %v", err)
 	}
-	if sent := (&console{path: opts.Console}).waitStats(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "not a directory") {
-		t.Fatalf("stats sent at the failure = %+v", sent[0])
+	select {
+	case sent := <-s.reports:
+		if !sent.Writer || !strings.Contains(sent.AttachError, "not a directory") {
+			t.Fatalf("stats sent at the failure = %+v", sent)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no stats sent at the failure")
 	}
 }
 
 func TestServePutsTheBazelrcBack(t *testing.T) {
 	opts := plainOptions(t)
-	opts.Bazelrc = filepath.Join(t.TempDir(), "bazel.bazelrc")
 	if err := os.WriteFile(opts.Bazelrc, []byte(otherRC), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s := startServe(t, opts)
-	want := otherRC + blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:" + s.port +
-		"\ncommon --experimental_remote_cache_eviction_retries=5\n" + blockEnd + "\n"
+	want := otherRC + rcBlock(s.port)
 	if got, _ := os.ReadFile(opts.Bazelrc); string(got) != want {
 		t.Fatalf("bazelrc:\n%s\nwant:\n%s", got, want)
 	}
@@ -210,5 +221,105 @@ func TestServePutsTheBazelrcBack(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(opts.Bazelrc); string(got) != want {
 		t.Fatalf("after a restart, bazelrc:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func listenNotify(t *testing.T) *net.UnixConn {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "notify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	path := filepath.Join(dir, "sock")
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("NOTIFY_SOCKET", path)
+
+	return conn
+}
+
+// A marker sent now arrives after anything sent before, so nothing waits for a message that never comes.
+func received(t *testing.T, conn *net.UnixConn) []string {
+	t.Helper()
+	const marker = "test: end"
+	if _, err := conn.WriteToUnix([]byte(marker), conn.LocalAddr().(*net.UnixAddr)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	b := make([]byte, 256)
+	for {
+		n, err := conn.Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b[:n]) == marker {
+			return got
+		}
+		got = append(got, string(b[:n]))
+	}
+}
+
+func TestServeTellsSystemdOnceItServes(t *testing.T) {
+	notify := listenNotify(t)
+	opts := plainOptions(t)
+	s := startServe(t, opts)
+	if got := received(t, notify); !slices.Equal(got, []string{"READY=1"}) {
+		t.Fatalf("systemd got %q, want READY=1 once", got)
+	}
+	if b, err := os.ReadFile(opts.Bazelrc); err != nil || string(b) != rcBlock(s.port) {
+		t.Fatalf("bazelrc = %q, %v", b, err)
+	}
+	caps, _, _ := s.clients(t)
+	if _, err := caps.GetCapabilities(t.Context(), &repb.GetCapabilitiesRequest{}); err != nil {
+		t.Fatalf("GetCapabilities = %v", err)
+	}
+}
+
+func TestServeFailsToStartWithoutItsPortAndBazelrc(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, breaks := range map[string]func(t *testing.T, opts *Options) (says string){
+		"port file": func(t *testing.T, opts *Options) string {
+			if err := os.MkdirAll(filepath.Join(opts.RunDir, portFile, "taken"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(opts.RunDir, portFile)
+		},
+		"bazelrc": func(_ *testing.T, opts *Options) string {
+			opts.Bazelrc = filepath.Join(file, "bazel.bazelrc")
+			return "add the cache to " + opts.Bazelrc
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			notify := listenNotify(t)
+			opts := plainOptions(t)
+			says := breaks(t, &opts)
+
+			_, err := start(t.Context(), opts, dirDisk{dir: opts.MountDir}, func(Stats) error { return nil }, &logs{})
+
+			if err == nil || !strings.Contains(err.Error(), says) {
+				t.Fatalf("start = %v, want a failure naming %s", err, says)
+			}
+			if got := received(t, notify); len(got) != 0 {
+				t.Fatalf("a failed start told systemd %q", got)
+			}
+		})
 	}
 }

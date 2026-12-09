@@ -1,6 +1,7 @@
 package buildcache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,107 +10,68 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/disk"
 )
 
-type Disk interface {
+type cacheDisk interface {
 	Mounted() (bool, error)
 	Mount(ctx context.Context) error
 	Usage() (float64, error)
-	Unmount() error
+	Unmount(ctx context.Context) error
 }
 
-type command func(ctx context.Context, name string, args ...string) (out []byte, code int, err error)
+type command func(ctx context.Context, name string, args ...string) (out []byte, err error)
 
-func runCommand(ctx context.Context, name string, args ...string) ([]byte, int, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return out, exit.ExitCode(), nil
-	}
+func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+// The kernel refuses an exclusive open of a disk that is mounted, has a mounted partition, or backs dm, md or swap.
+func openExclusive(dev string) error {
+	f, err := os.OpenFile(dev, os.O_RDONLY|os.O_EXCL, 0)
 	if err != nil {
-		return out, -1, err
+		return err
 	}
 
-	return out, 0, nil
+	return f.Close()
 }
-
-const (
-	// Every attached disk shows the same serial; sandboxd pins the cache disk to PCI slot 6.
-	cacheDiskPath = "/dev/disk/by-path/pci-0000:00:06.0"
-	formatTimeout = 2 * time.Minute
-)
 
 type blockDisk struct {
 	dir       string
-	label     string
 	byPath    string
-	sysBlock  string
 	mountinfo string
-	poll      time.Duration
 	run       command
+	claim     func(dev string) error
 }
 
 func newBlockDisk(dir string) *blockDisk {
-	return &blockDisk{
-		dir: dir, label: "wb-cache", byPath: cacheDiskPath, sysBlock: "/sys/block", mountinfo: "/proc/self/mountinfo",
-		poll: 100 * time.Millisecond, run: runCommand,
-	}
-}
-
-type mountEntry struct{ source, point string }
-
-func (b *blockDisk) mounts() ([]mountEntry, error) {
-	data, err := os.ReadFile(b.mountinfo)
-	if err != nil {
-		return nil, err
-	}
-	var out []mountEntry
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		sep := slices.Index(fields, "-")
-		if sep < 6 || len(fields) < sep+3 {
-			continue
-		}
-		out = append(out, mountEntry{source: fields[sep+2], point: fields[4]})
-	}
-
-	return out, nil
+	return &blockDisk{dir: dir, byPath: cacheDiskPath, mountinfo: mountinfoPath, run: runCommand, claim: openExclusive}
 }
 
 func (b *blockDisk) Mounted() (bool, error) {
-	mounts, err := b.mounts()
+	data, err := os.ReadFile(b.mountinfo)
 	if err != nil {
 		return false, err
 	}
-
-	return slices.ContainsFunc(mounts, func(m mountEntry) bool { return m.point == b.dir }), nil
-}
-
-func (b *blockDisk) inUse(dev string, mounts []mountEntry) bool {
-	for _, m := range mounts {
-		rest, ok := strings.CutPrefix(m.source, dev)
-		part := strings.TrimPrefix(rest, "p")
-		if ok && (rest == "" || part != "" && strings.Trim(part, "0123456789") == "") {
-			return true
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if sep := slices.Index(fields, "-"); sep >= 6 && len(fields) >= sep+3 && fields[4] == b.dir {
+			return true, nil
 		}
 	}
-	holders, _ := os.ReadDir(filepath.Join(b.sysBlock, filepath.Base(dev), "holders"))
 
-	return len(holders) > 0
+	return false, nil
 }
 
 func (b *blockDisk) await(ctx context.Context) (string, error) {
-	tick := time.NewTicker(b.poll)
+	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
 	for {
-		if target, err := os.Readlink(b.byPath); err == nil {
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(b.byPath), target)
-			}
-			if _, err := os.Stat(target); err == nil {
-				return target, nil
-			}
+		if dev, err := filepath.EvalSymlinks(b.byPath); err == nil {
+			return dev, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -128,16 +90,13 @@ const (
 )
 
 func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, error) {
-	out, code, err := b.run(ctx, "blkid", "-p", "-o", "export", dev)
-	if err != nil {
-		return foreign, "", fmt.Errorf("blkid %s: %w", dev, err)
-	}
-	switch code {
-	case 0:
-	case 2: // blkid found no signature
+	out, err := b.run(ctx, "blkid", "-p", "-o", "export", dev)
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) && exit.ExitCode() == 2 { // blkid found no signature
 		return blank, "", nil
-	default:
-		return foreign, "", fmt.Errorf("blkid %s exited %d: %s", dev, code, strings.TrimSpace(string(out)))
+	}
+	if err != nil {
+		return foreign, "", fmt.Errorf("blkid %s: %w: %s", dev, err, bytes.TrimSpace(out))
 	}
 	tags := map[string]string{}
 	var found []string
@@ -147,27 +106,23 @@ func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, er
 			found = append(found, k+"="+v)
 		}
 	}
-	if tags["TYPE"] == "ext4" && tags["LABEL"] == b.label {
+	if tags["TYPE"] == "ext4" && tags["LABEL"] == cacheLabel {
 		return ours, "", nil
 	}
 
 	return foreign, strings.Join(found, " "), nil
 }
 
-func (b *blockDisk) must(ctx context.Context, name string, args ...string) error {
-	out, code, err := b.run(ctx, name, args...)
-	if err == nil && code != 0 {
-		err = fmt.Errorf("exited %d: %s", code, strings.TrimSpace(string(out)))
-	}
-	if err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+func (b *blockDisk) do(ctx context.Context, name string, args ...string) error {
+	if out, err := b.run(ctx, name, args...); err != nil {
+		return fmt.Errorf("%s: %w: %s", name, err, bytes.TrimSpace(out))
 	}
 
 	return nil
 }
 
 func (b *blockDisk) mkfs(ctx context.Context, dev string) error {
-	return b.must(ctx, "mkfs.ext4", "-q", "-F", "-L", b.label, "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", dev)
+	return b.do(ctx, "mkfs.ext4", "-q", "-F", "-L", cacheLabel, "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", dev)
 }
 
 func (b *blockDisk) mount(ctx context.Context, dev string) error {
@@ -175,7 +130,7 @@ func (b *blockDisk) mount(ctx context.Context, dev string) error {
 		return err
 	}
 
-	return b.must(ctx, "mount", "-t", "ext4", "-o", "noatime,discard,noinit_itable", dev, b.dir)
+	return b.do(ctx, "mount", "-t", "ext4", "-o", "noatime,discard,noinit_itable", dev, b.dir)
 }
 
 func (b *blockDisk) Mount(ctx context.Context) error {
@@ -183,12 +138,11 @@ func (b *blockDisk) Mount(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	mounts, err := b.mounts()
-	if err != nil {
-		return err
-	}
-	if b.inUse(dev, mounts) {
+	switch err := b.claim(dev); {
+	case errors.Is(err, syscall.EBUSY):
 		return fmt.Errorf("%s (%s) is in use", b.byPath, dev)
+	case err != nil:
+		return err
 	}
 	// A format cut short by the job ending would leave a half-made file system behind.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), formatTimeout)
@@ -217,15 +171,21 @@ func (b *blockDisk) Mount(ctx context.Context) error {
 	return b.mount(ctx, dev)
 }
 
-func (b *blockDisk) Usage() (float64, error) { return usage(b.dir) }
+func (b *blockDisk) Usage() (float64, error) {
+	u, err := disk.Usage(b.dir)
+	if err != nil {
+		return 0, err
+	}
 
-func (b *blockDisk) Unmount() error {
+	return u.UsedPercent / 100, nil
+}
+
+func (b *blockDisk) Unmount(ctx context.Context) error {
 	mounted, err := b.Mounted()
 	if err != nil || !mounted {
 		return err
 	}
-	ctx := context.Background()
-	synced := b.must(ctx, "sync", "-f", b.dir)
+	synced := b.do(ctx, "sync", "-f", b.dir)
 
-	return errors.Join(synced, b.must(ctx, "umount", b.dir))
+	return errors.Join(synced, b.do(ctx, "umount", b.dir))
 }

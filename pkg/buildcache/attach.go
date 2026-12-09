@@ -11,16 +11,13 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
 
-const deviceWait = 45 * time.Second
-
 type gate struct {
-	ctx        context.Context
-	disk       Disk
-	stats      *counters
-	root       string
-	console    string
-	log        log.ILogger
-	deviceWait time.Duration
+	ctx    context.Context
+	disk   cacheDisk
+	stats  *counters
+	root   string
+	report func(Stats) error
+	log    log.ILogger
 
 	once sync.Once
 	done chan struct{}
@@ -28,16 +25,8 @@ type gate struct {
 	err  error
 }
 
-func newGate(ctx context.Context, disk Disk, stats *counters, root, console string, logger log.ILogger) *gate {
-	g := &gate{ctx: ctx, disk: disk, stats: stats, root: root, console: console, log: logger, deviceWait: deviceWait, done: make(chan struct{})}
-	if s := stats.snapshot(); s.AttachError != "" {
-		g.once.Do(func() {
-			g.err = errors.New(s.AttachError)
-			close(g.done)
-		})
-	}
-
-	return g
+func newGate(ctx context.Context, disk cacheDisk, stats *counters, root string, report func(Stats) error, logger log.ILogger) *gate {
+	return &gate{ctx: ctx, disk: disk, stats: stats, root: root, report: report, log: logger, done: make(chan struct{})}
 }
 
 func (g *gate) Store(ctx context.Context) (*store.Store, error) {
@@ -51,48 +40,53 @@ func (g *gate) Store(ctx context.Context) (*store.Store, error) {
 }
 
 func (g *gate) wait(timeout time.Duration) {
-	g.once.Do(func() {
-		g.err = errors.New("cache serve is stopping")
-		close(g.done)
-	})
+	g.once.Do(func() { g.settle(nil, errors.New("cache serve is stopping")) })
 	select {
 	case <-g.done:
 	case <-time.After(timeout):
 	}
 }
 
+func (g *gate) settle(st *store.Store, err error) {
+	g.st, g.err = st, err
+	close(g.done)
+}
+
 func (g *gate) attach() {
-	defer g.reportFailure()
-	defer close(g.done)
 	started := time.Now()
 	mounted, err := g.disk.Mounted()
+	// Only a disk left mounted by a serve that died mid-attach is reused; any other recorded failure stands.
+	if recorded := g.stats.snapshot().AttachError; recorded != "" && (!mounted || recorded != unfinished) {
+		g.settle(nil, errors.New(recorded))
+		return
+	}
 	if err == nil && !mounted {
 		err = g.mount()
 	}
+	var st *store.Store
 	if err == nil {
-		g.st, err = store.Open(g.root, g.lost)
+		st, err = store.Open(g.root, g.lost)
 	}
-	if err != nil {
-		g.st, g.err = nil, fmt.Errorf("the cache disk is not attached: %w", err)
-		g.log.Errorf("%v", g.err)
-	} else if mounted {
+	switch {
+	case err != nil:
+		err = fmt.Errorf("the cache disk is not attached: %w", err)
+		g.log.Errorf("%v", err)
+		g.stats.attached(time.Since(started), err)
+	case mounted:
 		g.log.Infof("serving the cache disk an earlier cache serve mounted")
-		return
-	} else {
-		g.log.Infof("the cache disk is mounted after %s", time.Since(started).Round(time.Millisecond))
+		g.stats.update(func(s *Stats) { s.Attached, s.AttachError = true, "" })
+	default:
+		took := time.Since(started)
+		g.log.Infof("the cache disk is mounted after %s", took.Round(time.Millisecond))
+		g.stats.attached(took, nil)
 	}
-	g.stats.attached(time.Since(started), g.err)
-	if err := g.stats.flush(); err != nil {
-		g.log.Warnf("write the stats: %v", err)
-	}
-}
-
-// A VM without a cache disk is stopped with no shutdown, so cache finish never runs to report these.
-func (g *gate) reportFailure() {
-	if g.err == nil {
+	g.flush()
+	g.settle(st, err)
+	if err == nil {
 		return
 	}
-	if err := report(g.console, g.stats.snapshot()); err != nil {
+	// A VM without a cache disk is stopped with no shutdown, so cache finish never runs to report this.
+	if err := g.report(g.stats.snapshot()); err != nil {
 		g.log.Warnf("report the stats: %v", err)
 	}
 }
@@ -100,15 +94,13 @@ func (g *gate) reportFailure() {
 func (g *gate) lost(err error) {
 	g.log.Errorf("%v; the cache is off for the rest of the job", err)
 	g.stats.update(func(s *Stats) { s.AttachError = err.Error() })
-	if err := g.stats.flush(); err != nil {
-		g.log.Warnf("write the stats: %v", err)
-	}
+	g.flush()
 }
 
 func (g *gate) mount() error {
 	g.stats.attaching()
 	g.flush()
-	ctx, cancel := context.WithTimeout(g.ctx, g.deviceWait)
+	ctx, cancel := context.WithTimeout(g.ctx, deviceWait)
 	defer cancel()
 
 	return g.disk.Mount(ctx)

@@ -2,22 +2,15 @@ package buildcache
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 )
 
-const statsLine = "warpbuild-bazel-cache-stats "
-
-var openConsole = func(path string) (io.WriteCloser, error) {
-	return os.OpenFile(path, consoleFlags, 0)
-}
-
-func report(console string, s Stats) error {
+func (o Options) report(s Stats) error {
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	f, err := openConsole(console)
+	f, err := os.OpenFile(o.Console, consoleFlags, 0)
 	if err != nil {
 		return err
 	}

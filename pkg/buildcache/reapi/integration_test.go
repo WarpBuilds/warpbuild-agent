@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	bspb "google.golang.org/genproto/googleapis/bytestream"
@@ -25,21 +25,22 @@ import (
 func TestIntegration(t *testing.T) {
 	h := newHarness(t)
 	c := h.client()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	caps, err := c.caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{InstanceName: "my-instance"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cc := caps.CacheCapabilities
+	zstdOnly := []repb.Compressor_Value{repb.Compressor_ZSTD}
 	if !slices.Equal(cc.DigestFunctions, []repb.DigestFunction_Value{repb.DigestFunction_SHA256}) ||
-		!cc.ActionCacheUpdateCapabilities.UpdateEnabled || len(cc.SupportedCompressors) != 0 ||
-		len(cc.SupportedBatchUpdateCompressors) != 0 || cc.MaxBatchTotalSizeBytes != MaxBatchTotalSize || caps.ExecutionCapabilities != nil {
+		!cc.ActionCacheUpdateCapabilities.UpdateEnabled || !slices.Equal(cc.SupportedCompressors, zstdOnly) ||
+		!slices.Equal(cc.SupportedBatchUpdateCompressors, zstdOnly) || cc.MaxBatchTotalSizeBytes != maxBatchTotalSize || caps.ExecutionCapabilities != nil {
 		t.Fatalf("capabilities = %v", caps)
 	}
 
-	small1, small2 := []byte("int main() { return 0; }"), randomBytes(t, 3000)
-	big := randomBytes(t, 3*readChunk+17)
+	small1, small2 := []byte("int main() { return 0; }"), randomBytes(3000)
+	big := randomBytes(3*readChunk + 17)
 	stdout := []byte("compiled ok\n")
 	all := []digest.Digest{digest.Of(small1), digest.Of(small2), digest.Of(big), digest.Of(stdout)}
 	missing, err := c.cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{pd(all[0]), pd(all[1]), pd(all[2]), pd(all[3]), pd(digest.Empty)}})
@@ -81,8 +82,7 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("ranged read = %d bytes, %v", len(b), err)
 	}
 	br, err := c.cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{
-		Digests:               []*repb.Digest{pd(all[0]), pd(all[1]), pd(digest.Empty), pd(digest.Of([]byte("nope")))},
-		AcceptableCompressors: []repb.Compressor_Value{repb.Compressor_ZSTD},
+		Digests: []*repb.Digest{pd(all[0]), pd(all[1]), pd(digest.Empty), pd(digest.Of([]byte("nope")))},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,91 +104,167 @@ func TestIntegration(t *testing.T) {
 	}
 }
 
-func dataCalls(ctx context.Context, c *client, d digest.Digest) map[string]func() error {
-	return map[string]func() error{
-		"GetActionResult": func() error {
+type dataCall struct {
+	whenOff codes.Code
+	call    func() error
+}
+
+func dataCalls(ctx context.Context, c *client, d digest.Digest) map[string]dataCall {
+	return map[string]dataCall{
+		"GetActionResult": {unusable, func() error {
 			_, err := c.ac.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: pd(d)})
 			return err
-		},
-		"UpdateActionResult": func() error {
+		}},
+		"UpdateActionResult": {unusable, func() error {
 			_, err := c.ac.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{ActionDigest: pd(d), ActionResult: &repb.ActionResult{}})
 			return err
-		},
-		"FindMissingBlobs": func() error {
+		}},
+		"FindMissingBlobs": {unusable, func() error {
 			_, err := c.cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{pd(d)}})
 			return err
-		},
-		"BatchUpdateBlobs": func() error {
+		}},
+		"BatchUpdateBlobs": {unusable, func() error {
 			_, err := c.cas.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: pd(d), Data: []byte("x")}}})
 			return err
-		},
-		"BatchReadBlobs": func() error {
+		}},
+		"BatchReadBlobs": {unusable, func() error {
 			_, err := c.cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{pd(d)}})
 			return err
-		},
-		"GetTree": func() error {
+		}},
+		"GetTree": {unusable, func() error {
 			_, err := recvTree(ctx, c, &repb.GetTreeRequest{RootDigest: pd(d)})
 			return err
-		},
-		"Read": func() error {
+		}},
+		"Read": {codes.NotFound, func() error {
 			_, err := read(ctx, c, blobName(d), 0, 0)
 			return err
-		},
-		"Write": func() error {
+		}},
+		"Write": {unusable, func() error {
 			_, err := write(ctx, c, uploadName(d), []byte("x"), 1)
 			return err
-		},
-		"QueryWriteStatus": func() error {
+		}},
+		"QueryWriteStatus": {unusable, func() error {
 			_, err := c.bs.QueryWriteStatus(ctx, &bspb.QueryWriteStatusRequest{ResourceName: uploadName(d)})
 			return err
-		},
+		}},
 	}
 }
 
 func TestUnattached(t *testing.T) {
 	_, addr := serve(t, disk{err: errors.New("the cache disk is not attached: /dev/disk/by-path/pci-0000:00:06.0 did not appear: context deadline exceeded")})
 	c := dial(t, addr)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if _, err := c.caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("capabilities need no disk: %v", err)
 	}
-	for name, call := range dataCalls(ctx, c, digest.Of([]byte("x"))) {
-		err := call()
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "did not appear") {
-			t.Errorf("%s = %v", name, err)
-		}
+	for name, dc := range dataCalls(ctx, c, digest.Of([]byte("x"))) {
+		t.Run(name, func(t *testing.T) {
+			if err := dc.call(); status.Code(err) != dc.whenOff || !strings.Contains(status.Convert(err).Message(), "did not appear") {
+				t.Error(err)
+			}
+		})
 	}
 }
 
 func TestDiskFailed(t *testing.T) {
 	h := newHarness(t)
 	c := h.client()
-	ctx := context.Background()
+	ctx := t.Context()
 	d := c.upload(t, []byte("x"))[0]
 	h.store.Fail(&fs.PathError{Op: "read", Path: h.path("cas", d), Err: syscall.EIO})
 
 	if _, err := c.caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("capabilities need no disk: %v", err)
 	}
-	for name, call := range dataCalls(ctx, c, d) {
-		err := call()
-		if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "the cache disk failed" {
-			t.Errorf("%s = %v", name, err)
-		}
+	for name, dc := range dataCalls(ctx, c, d) {
+		t.Run(name, func(t *testing.T) {
+			if err := dc.call(); status.Code(err) != dc.whenOff || status.Convert(err).Message() != "the cache disk failed" {
+				t.Error(err)
+			}
+		})
 	}
-	err := toStatus(fmt.Errorf("%w: %w", store.ErrDiskFailed, &fs.PathError{Op: "write", Path: "/x", Err: syscall.EROFS}))
+	err := toStatus(h.store, fmt.Errorf("%w: %w", store.ErrDiskFailed, &fs.PathError{Op: "write", Path: "/x", Err: syscall.EROFS}))
 	if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "the cache disk failed" {
 		t.Fatalf("a call that meets the failure = %v", err)
 	}
 }
 
+func TestDiskFailureMidRead(t *testing.T) {
+	lost := make(chan error, 1)
+	st, err := store.Open(t.TempDir(), func(err error) { lost <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = evicted(readFailed(st, digest.Of([]byte("x")), &fs.PathError{Op: "read", Path: "/x", Err: syscall.EIO}))
+	if status.Code(err) != codes.NotFound || status.Convert(err).Message() != "the cache disk failed" || len(lost) != 1 {
+		t.Fatalf("a read the disk fails partway = %v, cache off: %v", err, st.Failed())
+	}
+}
+
+func TestUnexpectedErrorTurnsTheCacheOff(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
+	for name, readBack := range map[string]func(ctx context.Context, c *client, d digest.Digest) error{
+		"ByteStream": func(ctx context.Context, c *client, d digest.Digest) error {
+			_, err := read(ctx, c, blobName(d), 0, 0)
+			return err
+		},
+		"BatchReadBlobs": func(ctx context.Context, c *client, d digest.Digest) error {
+			br, err := c.cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{pd(d)}})
+			if err != nil {
+				return err
+			}
+			return status.ErrorProto(br.Responses[0].Status)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			lost := make(chan error, 1)
+			st, err := store.Open(root, func(err error) { lost <- err })
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats, addr := serve(t, disk{st: st})
+			h := &harness{t: t, root: root, store: st, stats: stats, addr: addr}
+			c := h.client()
+			ctx := t.Context()
+			d := c.upload(t, []byte("x"))[0]
+			if err := os.Chmod(h.path("cas", d), 0); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := readBack(ctx, c, d); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "the cache disk failed" {
+				t.Fatalf("a read the disk refuses = %v", err)
+			}
+			select {
+			case err := <-lost:
+				if !errors.Is(err, store.ErrDiskFailed) || !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("the cache went off with %v", err)
+				}
+			default:
+				t.Fatal("the cache stayed on")
+			}
+			for name, dc := range dataCalls(ctx, c, digest.Of([]byte("y"))) {
+				t.Run(name, func(t *testing.T) {
+					if err := dc.call(); status.Code(err) != dc.whenOff || status.Convert(err).Message() != "the cache disk failed" {
+						t.Error(err)
+					}
+				})
+			}
+		})
+	}
+}
+
 type attaching struct {
+	entered chan struct{}
 	release chan struct{}
 	st      *store.Store
 }
 
 func (d attaching) Store(ctx context.Context) (*store.Store, error) {
+	close(d.entered)
 	select {
 	case <-d.release:
 		return d.st, nil
@@ -202,36 +278,39 @@ func TestDataCallsWaitForTheAttach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := attaching{release: make(chan struct{}), st: st}
+	d := attaching{entered: make(chan struct{}), release: make(chan struct{}), st: st}
 	_, addr := serve(t, d)
 	c := dial(t, addr)
 	blob := digest.Of([]byte("x"))
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.cas.FindMissingBlobs(context.Background(), &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{pd(blob)}})
+		_, err := c.cas.FindMissingBlobs(t.Context(), &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{pd(blob)}})
 		done <- err
 	}()
+	<-d.entered
 	select {
 	case err := <-done:
 		t.Fatalf("a call during the attach returned at once: %v", err)
-	case <-time.After(300 * time.Millisecond):
+	default:
 	}
 	close(d.release)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("the call after the attach = %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the call never returned")
+	if err := <-done; err != nil {
+		t.Fatalf("the call after the attach = %v", err)
 	}
 }
 
 func TestDiskFullIsNotRetried(t *testing.T) {
+	st, err := store.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{"/mnt/warpbuild-cache/bazel/tmp/cas-1", "/mnt/warpbuild-cache/bazel/tmp/ac-2"} {
-		err := toStatus(&fs.PathError{Op: "write", Path: path, Err: syscall.ENOSPC})
+		err := toStatus(st, &fs.PathError{Op: "write", Path: path, Err: syscall.ENOSPC})
 		if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "the cache disk is full" {
 			t.Fatalf("a full disk = %v", err)
 		}
+	}
+	if st.Failed() {
+		t.Fatal("a full disk turned the cache off")
 	}
 }

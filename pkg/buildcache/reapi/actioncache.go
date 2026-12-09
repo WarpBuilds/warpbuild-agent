@@ -3,6 +3,7 @@ package reapi
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis/build/bazel/semver"
@@ -14,7 +15,7 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
 )
 
-const maxDirectories = 1 << 16
+var errIncomplete = errors.New("the result names blobs the CAS does not have")
 
 type capabilities struct {
 	repb.UnimplementedCapabilitiesServer
@@ -23,11 +24,13 @@ type capabilities struct {
 func (capabilities) GetCapabilities(context.Context, *repb.GetCapabilitiesRequest) (*repb.ServerCapabilities, error) {
 	return &repb.ServerCapabilities{
 		CacheCapabilities: &repb.CacheCapabilities{
-			DigestFunctions:               []repb.DigestFunction_Value{repb.DigestFunction_SHA256},
-			ActionCacheUpdateCapabilities: &repb.ActionCacheUpdateCapabilities{UpdateEnabled: true},
-			MaxBatchTotalSizeBytes:        MaxBatchTotalSize,
-			SymlinkAbsolutePathStrategy:   repb.SymlinkAbsolutePathStrategy_ALLOWED,
-			MaxCasBlobSizeBytes:           store.MaxBlobSize,
+			DigestFunctions:                 []repb.DigestFunction_Value{repb.DigestFunction_SHA256},
+			ActionCacheUpdateCapabilities:   &repb.ActionCacheUpdateCapabilities{UpdateEnabled: true},
+			MaxBatchTotalSizeBytes:          maxBatchTotalSize,
+			SymlinkAbsolutePathStrategy:     repb.SymlinkAbsolutePathStrategy_ALLOWED,
+			SupportedCompressors:            []repb.Compressor_Value{repb.Compressor_ZSTD},
+			SupportedBatchUpdateCompressors: []repb.Compressor_Value{repb.Compressor_ZSTD},
+			MaxCasBlobSizeBytes:             store.MaxBlobSize,
 		},
 		LowApiVersion:  &semver.SemVer{Major: 2},
 		HighApiVersion: &semver.SemVer{Major: 2, Minor: 3},
@@ -45,18 +48,20 @@ func (a *actionCache) GetActionResult(ctx context.Context, req *repb.GetActionRe
 	}
 	d, err := fromProto(req.ActionDigest)
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	st, err := a.s.store(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ar, size, err := a.s.completeResult(ctx, st, d)
-	if status.Code(err) == codes.NotFound {
+	ar, size, err := completeResult(ctx, st, d)
+	switch {
+	case err == nil:
+	case incomplete(err), errors.Is(err, digest.ErrInvalid):
 		a.s.stats.Miss()
-	}
-	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.NotFound, err.Error())
+	default:
+		return nil, toStatus(st, err)
 	}
 	a.s.stats.Hit()
 	a.s.stats.Read(size)
@@ -64,31 +69,28 @@ func (a *actionCache) GetActionResult(ctx context.Context, req *repb.GetActionRe
 	return ar, nil
 }
 
-func (s *Server) completeResult(ctx context.Context, st *store.Store, action digest.Digest) (*repb.ActionResult, int64, error) {
+func incomplete(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, errIncomplete) || errors.Is(err, errUnreadable) || errors.Is(err, errTooBig)
+}
+
+func completeResult(ctx context.Context, st *store.Store, action digest.Digest) (*repb.ActionResult, int64, error) {
 	b, err := st.GetAction(action)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, 0, status.Error(codes.NotFound, "no result for this action")
-	}
 	if err != nil {
-		return nil, 0, toStatus(err)
+		return nil, 0, fmt.Errorf("the result of %s: %w", action, err)
 	}
 	ar := &repb.ActionResult{}
 	if err := proto.Unmarshal(b, ar); err != nil {
-		return nil, 0, status.Error(codes.NotFound, "the stored result is not readable")
+		return nil, 0, fmt.Errorf("the result of %s: %w ActionResult: %w", action, errUnreadable, err)
 	}
-	refs, err := s.references(ctx, st, ar)
+	refs, err := references(ctx, st, ar)
 	if err != nil {
 		return nil, 0, err
 	}
-	missing, err := st.Missing(refs, false)
-	if err != nil {
-		return nil, 0, toStatus(err)
+	if err := present(st, refs, false); err != nil {
+		return nil, 0, err
 	}
-	if len(missing) > 0 {
-		return nil, 0, status.Errorf(codes.NotFound, "%d blobs of the result are gone, such as %s", len(missing), missing[0])
-	}
-	st.Touch(store.CAS, refs...)
-	st.Touch(store.AC, action)
+	st.Touch(refs...)
+	st.TouchAction(action)
 
 	return ar, int64(len(b)), nil
 }
@@ -99,7 +101,7 @@ func (a *actionCache) UpdateActionResult(ctx context.Context, req *repb.UpdateAc
 	}
 	d, err := fromProto(req.ActionDigest)
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if req.ActionResult == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing action result")
@@ -108,48 +110,44 @@ func (a *actionCache) UpdateActionResult(ctx context.Context, req *repb.UpdateAc
 	if err != nil {
 		return nil, err
 	}
-	refs, err := a.s.references(ctx, st, req.ActionResult)
-	if status.Code(err) == codes.NotFound {
-		return nil, status.Error(codes.FailedPrecondition, status.Convert(err).Message())
+	refs, err := references(ctx, st, req.ActionResult)
+	if err == nil {
+		err = present(st, refs, true)
 	}
-	if err != nil {
-		return nil, err
-	}
-	missing, err := st.Missing(refs, true)
-	if err != nil {
-		return nil, toStatus(err)
-	}
-	if len(missing) > 0 {
-		return nil, status.Errorf(codes.FailedPrecondition, "%d blobs the result names are not in the CAS, such as %s", len(missing), missing[0])
+	switch {
+	case err == nil:
+	case errors.Is(err, digest.ErrInvalid):
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	case incomplete(err):
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		return nil, toStatus(st, err)
 	}
 	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(req.ActionResult)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := st.PutAction(d, b); err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(st, err)
 	}
 	a.s.stats.Wrote(int64(len(b)))
 
 	return req.ActionResult, nil
 }
 
-func readProto(st *store.Store, d digest.Digest, msg proto.Message) error {
-	b, err := st.Get(d)
-	if errors.Is(err, store.ErrNotFound) {
-		return status.Errorf(codes.NotFound, "%s is gone", d)
-	}
+func present(st *store.Store, ds []digest.Digest, touch bool) error {
+	missing, err := st.Missing(ds, touch)
 	if err != nil {
-		return toStatus(err)
+		return err
 	}
-	if err := proto.Unmarshal(b, msg); err != nil {
-		return status.Errorf(codes.NotFound, "%s is not a readable %s", d, msg.ProtoReflect().Descriptor().Name())
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %d, such as %s", errIncomplete, len(missing), missing[0])
 	}
 
 	return nil
 }
 
-func (s *Server) references(ctx context.Context, st *store.Store, ar *repb.ActionResult) ([]digest.Digest, error) {
+func references(ctx context.Context, st *store.Store, ar *repb.ActionResult) ([]digest.Digest, error) {
 	var refs []digest.Digest
 	add := func(pd *repb.Digest) error {
 		if pd == nil {
@@ -157,7 +155,7 @@ func (s *Server) references(ctx context.Context, st *store.Store, ar *repb.Actio
 		}
 		d, err := fromProto(pd)
 		if err != nil {
-			return status.Errorf(codes.NotFound, "the result names a bad digest: %v", err)
+			return err
 		}
 		refs = append(refs, d)
 		return nil
@@ -167,14 +165,16 @@ func (s *Server) references(ctx context.Context, st *store.Store, ar *repb.Actio
 			return nil, err
 		}
 	}
-	if err := errors.Join(add(ar.StdoutDigest), add(ar.StderrDigest)); err != nil {
-		return nil, err
+	for _, pd := range []*repb.Digest{ar.StdoutDigest, ar.StderrDigest} {
+		if err := add(pd); err != nil {
+			return nil, err
+		}
 	}
 	for _, dir := range ar.OutputDirectories {
 		if err := add(dir.TreeDigest); err != nil {
 			return nil, err
 		}
-		dirs, walked, err := s.outputDirectories(ctx, st, dir)
+		dirs, walked, err := outputDirectories(ctx, st, dir)
 		if err != nil {
 			return nil, err
 		}
@@ -191,12 +191,12 @@ func (s *Server) references(ctx context.Context, st *store.Store, ar *repb.Actio
 	return refs, nil
 }
 
-func (s *Server) outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDirectory) ([]*repb.Directory, []digest.Digest, error) {
+func outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDirectory) ([]*repb.Directory, []digest.Digest, error) {
 	var dirs []*repb.Directory
 	if dir.TreeDigest != nil {
 		td, err := fromProto(dir.TreeDigest)
 		if err != nil {
-			return nil, nil, status.Errorf(codes.NotFound, "bad tree digest: %v", err)
+			return nil, nil, err
 		}
 		tree := &repb.Tree{}
 		if err := readProto(st, td, tree); err != nil {
@@ -210,7 +210,11 @@ func (s *Server) outputDirectories(ctx context.Context, st *store.Store, dir *re
 	if dir.RootDirectoryDigest == nil {
 		return dirs, nil, nil
 	}
-	walked, visited, err := walk(ctx, st, dir.RootDirectoryDigest)
+	root, err := fromProto(dir.RootDirectoryDigest)
+	if err != nil {
+		return nil, nil, err
+	}
+	walked, visited, err := walk(ctx, st, root)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -218,34 +222,14 @@ func (s *Server) outputDirectories(ctx context.Context, st *store.Store, dir *re
 	return append(dirs, walked...), visited, nil
 }
 
-func walk(ctx context.Context, st *store.Store, root *repb.Digest) ([]*repb.Directory, []digest.Digest, error) {
-	queue := []*repb.Digest{root}
-	seen := map[digest.Digest]bool{}
+func walk(ctx context.Context, st *store.Store, root digest.Digest) ([]*repb.Directory, []digest.Digest, error) {
 	var dirs []*repb.Directory
 	var visited []digest.Digest
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, status.FromContextError(err).Err()
-		}
-		d, err := fromProto(queue[0])
-		queue = queue[1:]
+	for n, err := range directories(ctx, st, root) {
 		if err != nil {
-			return nil, nil, status.Errorf(codes.NotFound, "bad directory digest: %v", err)
-		}
-		if seen[d] {
-			continue
-		}
-		if seen[d] = true; len(seen) > maxDirectories {
-			return nil, nil, status.Error(codes.NotFound, "output directory is too deep to check")
-		}
-		dir := &repb.Directory{}
-		if err := readProto(st, d, dir); err != nil {
 			return nil, nil, err
 		}
-		dirs, visited = append(dirs, dir), append(visited, d)
-		for _, sub := range dir.Directories {
-			queue = append(queue, sub.Digest)
-		}
+		dirs, visited = append(dirs, n.dir), append(visited, n.d)
 	}
 
 	return dirs, visited, nil

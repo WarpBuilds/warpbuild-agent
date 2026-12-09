@@ -9,9 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/digest"
@@ -72,7 +72,7 @@ func TestLayoutAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := io.ReadAll(f)
+	b, _ := io.ReadAll(io.NewSectionReader(f, 0, d.Size))
 	f.Close()
 	if string(b) != string(data) {
 		t.Fatalf("Open read %q", b)
@@ -146,7 +146,7 @@ func TestWritesAreVerified(t *testing.T) {
 func TestCorruptBlobIsDropped(t *testing.T) {
 	s, _ := open(t)
 	d := put(t, s, []byte("0123456789"))
-	if err := os.WriteFile(s.path(CAS, d), []byte("012345678X"), 0o600); err != nil {
+	if err := os.WriteFile(s.path(casDir, d), []byte("012345678X"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(d); !errors.Is(err, ErrNotFound) {
@@ -156,7 +156,7 @@ func TestCorruptBlobIsDropped(t *testing.T) {
 		t.Fatal("the corrupt blob is still there")
 	}
 	d = put(t, s, []byte("abc"))
-	if err := os.WriteFile(s.path(CAS, d), []byte("abcd"), 0o600); err != nil {
+	if err := os.WriteFile(s.path(casDir, d), []byte("abcd"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if missing, _ := s.Missing([]digest.Digest{d}, false); !slices.Equal(missing, []digest.Digest{d}) {
@@ -167,32 +167,32 @@ func TestCorruptBlobIsDropped(t *testing.T) {
 func TestTouchRefreshesOnlyStaleEntries(t *testing.T) {
 	s, _ := open(t)
 	stale, fresh := put(t, s, []byte("stale")), put(t, s, []byte("fresh"))
-	age(t, s.path(CAS, stale), 40*24*time.Hour)
-	age(t, s.path(CAS, fresh), time.Hour)
-	freshBefore := mtime(t, s.path(CAS, fresh))
+	age(t, s.path(casDir, stale), 40*24*time.Hour)
+	age(t, s.path(casDir, fresh), touchAge/2)
+	freshBefore := mtime(t, s.path(casDir, fresh))
 
 	if missing, err := s.Missing([]digest.Digest{stale, fresh}, false); err != nil || len(missing) != 0 {
 		t.Fatalf("missing = %v", missing)
 	}
-	if time.Since(mtime(t, s.path(CAS, stale))) < 39*24*time.Hour {
+	if time.Since(mtime(t, s.path(casDir, stale))) < 39*24*time.Hour {
 		t.Fatal("Missing without touch touched")
 	}
 	_, _ = s.Missing([]digest.Digest{stale, fresh}, true)
-	if time.Since(mtime(t, s.path(CAS, stale))) > time.Minute {
+	if time.Since(mtime(t, s.path(casDir, stale))) > time.Minute {
 		t.Fatal("a stale entry was not touched")
 	}
-	if !mtime(t, s.path(CAS, fresh)).Equal(freshBefore) {
-		t.Fatal("an entry used within the day was touched again")
+	if !mtime(t, s.path(casDir, fresh)).Equal(freshBefore) {
+		t.Fatal("an entry used within touchAge was touched again")
 	}
 
 	action := digest.Of([]byte("action"))
 	if err := s.PutAction(action, []byte("result")); err != nil {
 		t.Fatal(err)
 	}
-	age(t, s.path(AC, action), 40*24*time.Hour)
-	s.Touch(AC, action)
-	if time.Since(mtime(t, s.path(AC, action))) > time.Minute {
-		t.Fatal("Touch did not refresh the action result")
+	age(t, s.path(acDir, action), 40*24*time.Hour)
+	s.TouchAction(action)
+	if time.Since(mtime(t, s.path(acDir, action))) > time.Minute {
+		t.Fatal("TouchAction did not refresh the action result")
 	}
 }
 
@@ -221,7 +221,7 @@ func TestTrim(t *testing.T) {
 		if err := s.PutAction(a, []byte("r")); err != nil {
 			t.Fatal(err)
 		}
-		paths := []string{s.path(CAS, d), s.path(AC, a)}
+		paths := []string{s.path(casDir, d), s.path(acDir, a)}
 		if i%2 == 0 {
 			for _, p := range paths {
 				age(t, p, 31*24*time.Hour)
@@ -238,14 +238,14 @@ func TestTrim(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ended, cancel := context.WithCancel(context.Background())
+	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	if n, finished, err := Trim(ended, root, time.Now().Add(-30*24*time.Hour)); err != nil || finished || n != 0 {
-		t.Fatalf("a trim whose time is up = %d, %v, %v", n, finished, err)
+	if n, err := Trim(ended, root, time.Now().Add(-30*24*time.Hour)); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("a trim whose time is up = %d, %v", n, err)
 	}
-	n, finished, err := Trim(context.Background(), root, time.Now().Add(-30*24*time.Hour))
-	if err != nil || !finished || n != int64(len(old)) {
-		t.Fatalf("trim = %d, %v, %v; want %d", n, finished, err, len(old))
+	n, err := Trim(t.Context(), root, time.Now().Add(-30*24*time.Hour))
+	if err != nil || n != int64(len(old)) {
+		t.Fatalf("trim = %d, %v; want %d", n, err, len(old))
 	}
 	for _, p := range old {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
@@ -266,7 +266,7 @@ func oldEntries(t *testing.T, root string, n int, prefixes ...int) {
 	t.Helper()
 	when := time.Now().Add(-31 * 24 * time.Hour)
 	for _, p := range prefixes {
-		dir := filepath.Join(root, CAS, fmt.Sprintf("%02x", p))
+		dir := filepath.Join(root, casDir, fmt.Sprintf("%02x", p))
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +284,7 @@ func oldEntries(t *testing.T, root string, n int, prefixes ...int) {
 
 func entries(t *testing.T, root string, prefix int) int {
 	t.Helper()
-	got, err := os.ReadDir(filepath.Join(root, CAS, fmt.Sprintf("%02x", prefix)))
+	got, err := os.ReadDir(filepath.Join(root, casDir, fmt.Sprintf("%02x", prefix)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,29 +293,50 @@ func entries(t *testing.T, root string, prefix int) int {
 }
 
 func TestTrimStopsAtItsBudget(t *testing.T) {
-	root := t.TempDir()
-	oldEntries(t, root, 600, 0)
-	slow := func(path string) (fs.FileInfo, error) {
-		time.Sleep(20 * time.Millisecond)
-		return os.Lstat(path)
-	}
-	const budget = 200 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		oldEntries(t, root, 600, 0)
+		// The budget ends partway through a stat, so the count does not hang on which timer fires first.
+		const stat, budget = 30 * time.Millisecond, 200 * time.Millisecond
+		slow := func(path string) (fs.FileInfo, error) {
+			time.Sleep(stat)
+			return os.Lstat(path)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
 
-	started := time.Now()
-	n, finished, err := trim(ctx, root, time.Now().Add(-30*24*time.Hour), 0, slow)
-	took := time.Since(started)
+		started := time.Now()
+		n, err := trim(ctx, root, time.Now().Add(-30*24*time.Hour), 0, slow)
+		took := time.Since(started)
 
-	if err != nil || finished {
-		t.Fatalf("trim = %d, %v, %v", n, finished, err)
-	}
-	if took > budget+300*time.Millisecond {
-		t.Fatalf("a trim with %s took %s", budget, took)
-	}
-	if n < 1 || n > int64(budget/(20*time.Millisecond))+1 || int64(entries(t, root, 0)) != 600-n {
-		t.Fatalf("trimmed %d of 600, leaving %d", n, entries(t, root, 0))
-	}
+		want := int64(budget/stat) + 1
+		if !errors.Is(err, context.DeadlineExceeded) || n != want || took != time.Duration(want)*stat {
+			t.Fatalf("trim = %d, %v after %s; want %d", n, err, took, want)
+		}
+		if left := entries(t, root, 0); left != 600-int(want) {
+			t.Fatalf("%d of 600 entries left", left)
+		}
+	})
+}
+
+func TestTrimKeepsWhatAJobUsed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, root := open(t)
+		d := put(t, s, []byte("used early in a long job"))
+		age(t, s.path(casDir, d), TrimDaysFull*24*time.Hour-time.Minute)
+		if _, err := s.Get(d); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(2 * time.Hour)
+		if _, err := Trim(t.Context(), root, time.Now().Add(-TrimDaysFull*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		if has, err := s.Has(d); !has || err != nil {
+			t.Fatalf("the shortest trim dropped an entry the job used: %v", err)
+		}
+	})
 }
 
 func TestTrimWrapsAround(t *testing.T) {
@@ -325,7 +346,7 @@ func TestTrimWrapsAround(t *testing.T) {
 		all[i] = i
 	}
 	oldEntries(t, root, 1, all...)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stats := 0
 	stopAfterThree := func(path string) (fs.FileInfo, error) {
@@ -335,10 +356,10 @@ func TestTrimWrapsAround(t *testing.T) {
 		return os.Lstat(path)
 	}
 
-	n, finished, err := trim(ctx, root, time.Now().Add(-30*24*time.Hour), 0xfe, stopAfterThree)
+	n, err := trim(ctx, root, time.Now().Add(-30*24*time.Hour), 0xfe, stopAfterThree)
 
-	if err != nil || finished || n != 3 {
-		t.Fatalf("trim = %d, %v, %v", n, finished, err)
+	if !errors.Is(err, context.Canceled) || n != 3 {
+		t.Fatalf("trim = %d, %v", n, err)
 	}
 	for p := range 256 {
 		want := 1
@@ -392,7 +413,8 @@ func TestDiskFailure(t *testing.T) {
 	if _, err := s.GetAction(action); !errors.Is(err, ErrDiskFailed) {
 		t.Fatalf("GetAction = %v", err)
 	}
-	if len(heard) != 1 || !strings.HasPrefix(heard[0].Error(), "the cache disk failed: stat ") || !errors.Is(heard[0], syscall.EIO) {
+	var pe *fs.PathError
+	if len(heard) != 1 || !errors.Is(heard[0], ErrDiskFailed) || !errors.As(heard[0], &pe) || pe.Op != "stat" || !errors.Is(heard[0], syscall.EIO) {
 		t.Fatalf("heard %v; want the first failure once", heard)
 	}
 }
@@ -408,9 +430,9 @@ func TestTrimStopsWhenTheDiskFails(t *testing.T) {
 		return os.Lstat(path)
 	}
 
-	n, finished, err := trim(context.Background(), root, time.Now().Add(-30*24*time.Hour), 0, failing)
+	n, err := trim(t.Context(), root, time.Now().Add(-30*24*time.Hour), 0, failing)
 
-	if !errors.Is(err, ErrDiskFailed) || finished || n != 2 || calls != 3 {
-		t.Fatalf("trim = %d, %v, %v after %d stats", n, finished, err, calls)
+	if !errors.Is(err, ErrDiskFailed) || n != 2 || calls != 3 {
+		t.Fatalf("trim = %d, %v after %d stats", n, err, calls)
 	}
 }

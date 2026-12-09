@@ -2,16 +2,25 @@ package buildcache
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 const rootMount = "22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw,discard\n"
+
+type exitCode int
+
+func (c exitCode) Error() string { return "exit status " + strconv.Itoa(int(c)) }
+func (c exitCode) ExitCode() int { return int(c) }
 
 type fakeHost struct {
 	t    *testing.T
@@ -21,24 +30,25 @@ type fakeHost struct {
 	mu        sync.Mutex
 	calls     []string
 	blkid     string
-	blkidCode int
+	blkidErr  error
+	claimErr  error
 	failMount int
 	failSync  bool
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
-	root := t.TempDir()
-	h := &fakeHost{t: t, root: root, blkidCode: 2}
-	h.disk = &blockDisk{
-		dir: filepath.Join(root, "mnt", "warpbuild-cache"), label: "wb-cache",
-		byPath: filepath.Join(root, "dev", "disk", "by-path", "pci-0000:00:06.0"), sysBlock: filepath.Join(root, "sys", "block"),
-		mountinfo: filepath.Join(root, "mountinfo"), poll: 10 * time.Millisecond, run: h.run,
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, d := range []string{h.disk.sysBlock, filepath.Dir(h.disk.byPath)} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	h := &fakeHost{t: t, root: root, blkidErr: exitCode(2)}
+	h.disk = &blockDisk{
+		dir: filepath.Join(root, "mnt", "warpbuild-cache"), byPath: filepath.Join(root, "dev", "disk", "by-path", "pci-0000:00:06.0"),
+		mountinfo: filepath.Join(root, "mountinfo"), run: h.run, claim: h.claim,
+	}
+	if err := os.MkdirAll(filepath.Dir(h.disk.byPath), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	h.setMounts(rootMount)
 	h.addDisk("vda")
@@ -57,9 +67,6 @@ func (h *fakeHost) setMounts(mountinfo string) {
 
 func (h *fakeHost) addDisk(name string) {
 	h.t.Helper()
-	if err := os.MkdirAll(filepath.Join(h.disk.sysBlock, name, "holders"), 0o755); err != nil {
-		h.t.Fatal(err)
-	}
 	if err := os.WriteFile(h.dev(name), nil, 0o644); err != nil {
 		h.t.Fatal(err)
 	}
@@ -73,27 +80,34 @@ func (h *fakeHost) plug() {
 	}
 }
 
-func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, int, error) {
+func (h *fakeHost) claim(string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.claimErr
+}
+
+func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	call := strings.Join(append([]string{name}, args...), " ")
 	h.calls = append(h.calls, strings.ReplaceAll(call, h.root, ""))
 	switch name {
 	case "blkid":
-		return []byte(h.blkid), h.blkidCode, nil
+		return []byte(h.blkid), h.blkidErr
 	case "sync":
 		if h.failSync {
-			return []byte("sync: error syncing '/mnt/warpbuild-cache': Input/output error"), 1, nil
+			return []byte("sync: error syncing '/mnt/warpbuild-cache': Input/output error"), exitCode(1)
 		}
 	case "mount":
 		if h.failMount > 0 {
 			h.failMount--
-			return []byte("mount: wrong fs type, bad option, bad superblock"), 32, nil
+			return []byte("mount: wrong fs type, bad option, bad superblock"), exitCode(32)
 		}
-		return nil, 0, os.MkdirAll(args[len(args)-1], 0o755)
+		return nil, os.MkdirAll(args[len(args)-1], 0o755)
 	}
 
-	return nil, 0, nil
+	return nil, nil
 }
 
 func (h *fakeHost) ran() []string {
@@ -105,7 +119,7 @@ func (h *fakeHost) ran() []string {
 
 func (h *fakeHost) mountIn(t *testing.T, wait time.Duration) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
 	defer cancel()
 
 	return h.disk.Mount(ctx)
@@ -124,36 +138,40 @@ func TestTheCacheDiskIsAtPCISlot6(t *testing.T) {
 }
 
 func TestMountWaitsForTheDisk(t *testing.T) {
-	h := newFakeHost(t)
-	h.addDisk("vdb")
-	go func() {
-		time.Sleep(50 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		h := newFakeHost(t)
+		h.addDisk("vdb")
+		mounted := make(chan error, 1)
+		go func() { mounted <- h.mountIn(t, deviceWait) }()
+		synctest.Wait()
 		h.plug()
-	}()
-	if err := h.mountIn(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := h.ran(), []string{blkidVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
-		t.Fatalf("ran %q, want %q", got, want)
-	}
+		if err := <-mounted; err != nil {
+			t.Fatal(err)
+		}
+		if got, want := h.ran(), []string{blkidVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
+			t.Fatalf("ran %q, want %q", got, want)
+		}
+	})
 }
 
 func TestMountTimesOut(t *testing.T) {
-	h := newFakeHost(t)
-	h.addDisk("vdc")
-	err := h.mountIn(t, 100*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "pci-0000:00:06.0 did not appear") {
-		t.Fatalf("Mount = %v", err)
-	}
-	if got := h.ran(); len(got) != 0 {
-		t.Fatalf("ran %q", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newFakeHost(t)
+		h.addDisk("vdc")
+		err := h.mountIn(t, deviceWait)
+		if err == nil || !strings.Contains(err.Error(), "pci-0000:00:06.0 did not appear") {
+			t.Fatalf("Mount = %v", err)
+		}
+		if got := h.ran(); len(got) != 0 {
+			t.Fatalf("ran %q", got)
+		}
+	})
 }
 
 func TestMountKeepsTheCache(t *testing.T) {
 	h := newFakeHost(t)
 	h.plug()
-	h.blkid, h.blkidCode = "DEVNAME=/dev/vdc\nLABEL=wb-cache\nUUID=8c1f\nVERSION=1.0\nTYPE=ext4\nUSAGE=filesystem\n", 0
+	h.blkid, h.blkidErr = "DEVNAME=/dev/vdc\nLABEL=wb-cache\nUUID=8c1f\nVERSION=1.0\nTYPE=ext4\nUSAGE=filesystem\n", nil
 	if err := h.mountIn(t, time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +183,7 @@ func TestMountKeepsTheCache(t *testing.T) {
 func TestMountRemakesACacheThatWillNotMount(t *testing.T) {
 	h := newFakeHost(t)
 	h.plug()
-	h.blkid, h.blkidCode, h.failMount = "LABEL=wb-cache\nTYPE=ext4\n", 0, 1
+	h.blkid, h.blkidErr, h.failMount = "LABEL=wb-cache\nTYPE=ext4\n", nil, 1
 	if err := h.mountIn(t, time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -180,48 +198,54 @@ func TestMountRefusesWhatIsNotTheCache(t *testing.T) {
 		"partition table": "PTUUID=1234\nPTTYPE=gpt\n",
 		"other ext4":      "LABEL=data\nTYPE=ext4\n",
 	} {
-		h := newFakeHost(t)
-		h.plug()
-		h.blkid, h.blkidCode = blkid, 0
-		err := h.mountIn(t, time.Second)
-		if err == nil || !strings.Contains(err.Error(), "not the cache") {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if got := h.ran(); !slices.Equal(got, []string{blkidVDC}) {
-			t.Fatalf("%s: ran %q", name, got)
-		}
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			h.plug()
+			h.blkid, h.blkidErr = blkid, nil
+			err := h.mountIn(t, time.Second)
+			if err == nil || !strings.Contains(err.Error(), "not the cache") {
+				t.Fatalf("Mount = %v", err)
+			}
+			if got := h.ran(); !slices.Equal(got, []string{blkidVDC}) {
+				t.Fatalf("ran %q", got)
+			}
+		})
+	}
+}
+
+func TestMountWhenBlkidFails(t *testing.T) {
+	h := newFakeHost(t)
+	h.plug()
+	h.blkid, h.blkidErr = "blkid: error: /dev/vdc: Input/output error", exitCode(4)
+	err := h.mountIn(t, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "exit status 4: blkid: error") {
+		t.Fatalf("Mount = %v", err)
+	}
+	if got := h.ran(); !slices.Equal(got, []string{blkidVDC}) {
+		t.Fatalf("ran %q", got)
 	}
 }
 
 func TestMountRefusesADiskInUse(t *testing.T) {
-	for name, setup := range map[string]func(h *fakeHost){
-		"mounted": func(h *fakeHost) { h.setMounts(rootMount + "40 22 252:32 / /data rw - ext4 " + h.dev("vdc") + " rw\n") },
-		"partition mounted": func(h *fakeHost) {
-			h.setMounts(rootMount + "40 22 252:33 / /data rw - ext4 " + h.dev("vdc1") + " rw\n")
-		},
-		"holder on it": func(h *fakeHost) {
-			if err := os.MkdirAll(filepath.Join(h.disk.sysBlock, "vdc", "holders", "dm-0"), 0o755); err != nil {
-				h.t.Fatal(err)
-			}
-		},
+	for name, tc := range map[string]struct {
+		errno syscall.Errno
+		says  string
+	}{
+		"mounted or held": {syscall.EBUSY, "is in use"},
+		"not openable":    {syscall.EACCES, "permission denied"},
 	} {
-		h := newFakeHost(t)
-		h.plug()
-		setup(h)
-		err := h.mountIn(t, time.Second)
-		if err == nil || !strings.Contains(err.Error(), "is in use") {
-			t.Fatalf("%s: Mount = %v", name, err)
-		}
-		if got := h.ran(); len(got) != 0 {
-			t.Fatalf("%s: ran %q", name, got)
-		}
-	}
-	h := newFakeHost(t)
-	h.plug()
-	h.addDisk("vdca")
-	h.setMounts(rootMount + "40 22 252:48 / /data rw - ext4 " + h.dev("vdca") + " rw\n")
-	if err := h.mountIn(t, time.Second); err != nil {
-		t.Fatalf("another disk whose name starts the same is mounted: %v", err)
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			h.plug()
+			h.claimErr = &fs.PathError{Op: "open", Path: h.dev("vdc"), Err: tc.errno}
+			err := h.mountIn(t, time.Second)
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("Mount = %v", err)
+			}
+			if got := h.ran(); len(got) != 0 {
+				t.Fatalf("ran %q", got)
+			}
+		})
 	}
 }
 
@@ -230,14 +254,14 @@ func TestUnmount(t *testing.T) {
 	if mounted, err := h.disk.Mounted(); err != nil || mounted {
 		t.Fatalf("Mounted = %v, %v", mounted, err)
 	}
-	if err := h.disk.Unmount(); err != nil || len(h.ran()) != 0 {
+	if err := h.disk.Unmount(t.Context()); err != nil || len(h.ran()) != 0 {
 		t.Fatalf("Unmount of nothing = %v, ran %q", err, h.ran())
 	}
 	h.setMounts(rootMount + "41 22 252:32 / " + h.disk.dir + " rw,noatime - ext4 /dev/vdc rw\n")
 	if mounted, err := h.disk.Mounted(); err != nil || !mounted {
 		t.Fatalf("Mounted = %v, %v", mounted, err)
 	}
-	if err := h.disk.Unmount(); err != nil {
+	if err := h.disk.Unmount(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := h.ran(), []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache"}; !slices.Equal(got, want) {
@@ -249,7 +273,7 @@ func TestUnmountAfterSyncFails(t *testing.T) {
 	h := newFakeHost(t)
 	h.setMounts(rootMount + "41 22 252:32 / " + h.disk.dir + " rw,noatime - ext4 /dev/vdc rw\n")
 	h.failSync = true
-	err := h.disk.Unmount()
+	err := h.disk.Unmount(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "Input/output error") {
 		t.Fatalf("Unmount = %v", err)
 	}
@@ -259,11 +283,11 @@ func TestUnmountAfterSyncFails(t *testing.T) {
 }
 
 func TestUsage(t *testing.T) {
-	full, err := usage(t.TempDir())
+	full, err := (&blockDisk{dir: t.TempDir()}).Usage()
 	if err != nil || full <= 0 || full > 1 {
-		t.Fatalf("usage = %v, %v", full, err)
+		t.Fatalf("Usage = %v, %v", full, err)
 	}
-	if _, err := usage(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Fatal("usage of a missing folder")
+	if _, err := (&blockDisk{dir: filepath.Join(t.TempDir(), "missing")}).Usage(); err == nil {
+		t.Fatal("Usage of a missing folder")
 	}
 }

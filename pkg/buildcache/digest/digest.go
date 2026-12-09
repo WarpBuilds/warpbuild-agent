@@ -8,10 +8,8 @@ import (
 	"strconv"
 )
 
-const HashSize = sha256.Size
-
 type Digest struct {
-	Hash [HashSize]byte
+	Hash [sha256.Size]byte
 	Size int64
 }
 
@@ -23,11 +21,14 @@ func Of(b []byte) Digest { return Digest{Hash: sha256.Sum256(b), Size: int64(len
 
 func Parse(hash string, size int64) (Digest, error) {
 	var d Digest
-	if len(hash) != 2*HashSize {
+	if len(hash) != 2*sha256.Size {
 		return d, fmt.Errorf("%w: hash %q is not 64 hex digits", ErrInvalid, hash)
 	}
 	if _, err := hex.Decode(d.Hash[:], []byte(hash)); err != nil {
 		return d, fmt.Errorf("%w: hash %q: %w", ErrInvalid, hash, err)
+	}
+	if d.HashString() != hash {
+		return d, fmt.Errorf("%w: hash %q is not lowercase", ErrInvalid, hash)
 	}
 	if size < 0 {
 		return d, fmt.Errorf("%w: negative size %d", ErrInvalid, size)
@@ -39,7 +40,7 @@ func Parse(hash string, size int64) (Digest, error) {
 
 func ParseSized(hash, size string) (Digest, error) {
 	n, err := strconv.ParseInt(size, 10, 64)
-	if err != nil {
+	if err != nil || strconv.FormatInt(n, 10) != size {
 		return Digest{}, fmt.Errorf("%w: size %q", ErrInvalid, size)
 	}
 

@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,53 +26,57 @@ var (
 )
 
 const (
-	AC  = "ac"
-	CAS = "cas"
+	acDir  = "ac"
+	casDir = "cas"
 
 	MaxBlobSize = 5 << 30
 
 	tmpDir = "tmp"
-	// Touching only stale entries saves a metadata write on most hits.
-	touchAge = 24 * time.Hour
+
+	TrimDays           = 30
+	TrimDaysNearlyFull = 7
+	TrimDaysFull       = 1
+	// Touching only stale entries saves a metadata write on most hits; it stays far under TrimDaysFull so a trim keeps what a job used.
+	touchAge = time.Hour
 )
 
 type Store struct {
 	root     string
-	now      func() time.Time
 	stat     func(string) (fs.FileInfo, error)
 	readFile func(string) ([]byte, error)
 	failed   func(error)
 
-	failOnce sync.Once
-	lost     atomic.Bool
+	lost atomic.Bool
 }
 
 func Open(root string, failed func(error)) (*Store, error) {
 	if err := os.RemoveAll(filepath.Join(root, tmpDir)); err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{AC, CAS, tmpDir} {
+	for _, dir := range []string{acDir, casDir, tmpDir} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
 			return nil, err
 		}
 	}
 
-	return &Store{root: root, now: time.Now, stat: os.Stat, readFile: os.ReadFile, failed: failed}, nil
+	return &Store{root: root, stat: os.Stat, readFile: os.ReadFile, failed: failed}, nil
 }
 
 func diskFailed(err error) bool { return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) }
 
-func (s *Store) Fail(err error) error {
-	if !diskFailed(err) {
-		return err
+func failure(err error) error {
+	if diskFailed(err) {
+		return fmt.Errorf("%w: %w", ErrDiskFailed, err)
 	}
-	err = fmt.Errorf("%w: %w", ErrDiskFailed, err)
-	s.failOnce.Do(func() {
-		s.lost.Store(true)
-		if s.failed != nil {
-			s.failed(err)
-		}
-	})
+
+	return err
+}
+
+func (s *Store) Fail(err error) error {
+	err = failure(err)
+	if errors.Is(err, ErrDiskFailed) && s.lost.CompareAndSwap(false, true) && s.failed != nil {
+		s.failed(err)
+	}
 
 	return err
 }
@@ -87,38 +90,40 @@ func (s *Store) path(kind string, d digest.Digest) string {
 }
 
 func (s *Store) touch(path string, info fs.FileInfo) {
-	now := s.now()
+	now := time.Now()
 	if now.Sub(info.ModTime()) >= touchAge {
 		_ = s.Fail(os.Chtimes(path, now, now))
 	}
 }
 
-func (s *Store) Touch(kind string, ds ...digest.Digest) {
+func (s *Store) touchEntry(kind string, d digest.Digest) {
+	p := s.path(kind, d)
+	info, err := s.stat(p)
+	if err != nil {
+		_ = s.Fail(err)
+		return
+	}
+	s.touch(p, info)
+}
+
+func (s *Store) Touch(ds ...digest.Digest) {
 	for _, d := range ds {
-		if kind == CAS && d.IsEmpty() {
-			continue
+		if !d.IsEmpty() {
+			s.touchEntry(casDir, d)
 		}
-		p := s.path(kind, d)
-		info, err := s.stat(p)
-		if err != nil {
-			_ = s.Fail(err)
-			continue
-		}
-		s.touch(p, info)
 	}
 }
 
+func (s *Store) TouchAction(d digest.Digest) { s.touchEntry(acDir, d) }
+
 func (s *Store) find(d digest.Digest) (string, fs.FileInfo, error) {
-	p := s.path(CAS, d)
+	p := s.path(casDir, d)
 	info, err := s.stat(p)
-	if err != nil {
-		if err = s.Fail(err); errors.Is(err, ErrDiskFailed) {
-			return p, nil, err
-		}
-		return p, nil, nil
+	if err = s.Fail(err); errors.Is(err, ErrDiskFailed) {
+		return p, nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() != d.Size {
-		return p, nil, nil
+	if err != nil || !info.Mode().IsRegular() || info.Size() != d.Size {
+		return p, nil, ErrNotFound
 	}
 
 	return p, info, nil
@@ -131,12 +136,12 @@ func (s *Store) Missing(ds []digest.Digest, touch bool) ([]digest.Digest, error)
 			continue
 		}
 		p, info, err := s.find(d)
-		if err != nil {
-			return nil, err
-		}
-		if info == nil {
+		if errors.Is(err, ErrNotFound) {
 			missing = append(missing, d)
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if touch {
 			s.touch(p, info)
@@ -160,9 +165,6 @@ func (s *Store) Get(d digest.Digest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info == nil {
-		return nil, ErrNotFound
-	}
 	b, err := s.readFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
@@ -179,21 +181,23 @@ func (s *Store) Get(d digest.Digest) ([]byte, error) {
 	return b, nil
 }
 
+type ReadAtCloser interface {
+	io.ReaderAt
+	io.Closer
+}
+
 type emptyBlob struct{ *bytes.Reader }
 
 func (emptyBlob) Close() error { return nil }
 
 // The caller checks the hash and passes read errors to Fail.
-func (s *Store) Open(d digest.Digest) (io.ReadSeekCloser, error) {
+func (s *Store) Open(d digest.Digest) (ReadAtCloser, error) {
 	if d.IsEmpty() {
 		return emptyBlob{bytes.NewReader(nil)}, nil
 	}
 	p, info, err := s.find(d)
 	if err != nil {
 		return nil, err
-	}
-	if info == nil {
-		return nil, ErrNotFound
 	}
 	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -207,7 +211,7 @@ func (s *Store) Open(d digest.Digest) (io.ReadSeekCloser, error) {
 	return f, nil
 }
 
-func (s *Store) Remove(d digest.Digest) { _ = s.Fail(os.Remove(s.path(CAS, d))) }
+func (s *Store) Remove(d digest.Digest) { _ = s.Fail(os.Remove(s.path(casDir, d))) }
 
 func (s *Store) place(tmp, kind string, d digest.Digest) error {
 	dst := s.path(kind, d)
@@ -218,19 +222,38 @@ func (s *Store) place(tmp, kind string, d digest.Digest) error {
 	return s.Fail(os.Rename(tmp, dst))
 }
 
+func (s *Store) writeFile(kind string, d digest.Digest, b []byte) (err error) {
+	f, err := os.CreateTemp(filepath.Join(s.root, tmpDir), kind+"-")
+	if err != nil {
+		return s.Fail(err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(f.Name())
+		}
+	}()
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return s.Fail(err)
+	}
+
+	return s.place(f.Name(), kind, d)
+}
+
 func (s *Store) Put(d digest.Digest, data []byte) (stored bool, err error) {
 	if has, err := s.Has(d); has || err != nil {
 		return false, err
 	}
-	w, err := s.NewWriter(d)
-	if err != nil {
-		return false, err
+	if d.Size > MaxBlobSize {
+		return false, ErrTooLarge
 	}
-	defer w.Abort()
-	if _, err := w.Write(data); err != nil {
-		return false, err
+	if digest.Of(data) != d {
+		return false, ErrDigestMismatch
 	}
-	if err := w.Commit(); err != nil {
+	if err := s.writeFile(casDir, d, data); err != nil {
 		return false, err
 	}
 
@@ -238,31 +261,33 @@ func (s *Store) Put(d digest.Digest, data []byte) (stored bool, err error) {
 }
 
 type Writer struct {
-	s *Store
-	d digest.Digest
-	f *os.File
-	h hash.Hash
-	n int64
+	s    *Store
+	d    digest.Digest
+	f    *os.File
+	h    hash.Hash
+	tee  io.Writer
+	n    int64
+	done bool
 }
 
 func (s *Store) NewWriter(d digest.Digest) (*Writer, error) {
 	if d.Size > MaxBlobSize {
 		return nil, ErrTooLarge
 	}
-	f, err := os.CreateTemp(filepath.Join(s.root, tmpDir), "cas-")
+	f, err := os.CreateTemp(filepath.Join(s.root, tmpDir), casDir+"-")
 	if err != nil {
 		return nil, s.Fail(err)
 	}
+	h := sha256.New()
 
-	return &Writer{s: s, d: d, f: f, h: sha256.New()}, nil
+	return &Writer{s: s, d: d, f: f, h: h, tee: io.MultiWriter(f, h)}, nil
 }
 
 func (w *Writer) Write(p []byte) (int, error) {
 	if w.n+int64(len(p)) > w.d.Size {
 		return 0, fmt.Errorf("%w: more than %d bytes", ErrDigestMismatch, w.d.Size)
 	}
-	n, err := w.f.Write(p)
-	w.h.Write(p[:n])
+	n, err := w.tee.Write(p)
 	w.n += int64(n)
 
 	return n, w.s.Fail(err)
@@ -276,17 +301,25 @@ func (w *Writer) Commit() error {
 	if err := w.f.Close(); err != nil {
 		return w.s.Fail(err)
 	}
+	if err := w.s.place(w.f.Name(), casDir, w.d); err != nil {
+		return err
+	}
+	w.done = true
 
-	return w.s.place(w.f.Name(), CAS, w.d)
+	return nil
 }
 
 func (w *Writer) Abort() {
+	if w.done {
+		return
+	}
+	w.done = true
 	_ = w.f.Close()
 	_ = os.Remove(w.f.Name())
 }
 
 func (s *Store) GetAction(d digest.Digest) ([]byte, error) {
-	b, err := s.readFile(s.path(AC, d))
+	b, err := s.readFile(s.path(acDir, d))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -294,19 +327,4 @@ func (s *Store) GetAction(d digest.Digest) ([]byte, error) {
 	return b, s.Fail(err)
 }
 
-func (s *Store) PutAction(d digest.Digest, b []byte) error {
-	f, err := os.CreateTemp(filepath.Join(s.root, tmpDir), "ac-")
-	if err != nil {
-		return s.Fail(err)
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(b)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return s.Fail(err)
-	}
-
-	return s.place(f.Name(), AC, d)
-}
+func (s *Store) PutAction(d digest.Digest, b []byte) error { return s.writeFile(acDir, d, b) }
