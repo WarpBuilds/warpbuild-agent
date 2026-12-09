@@ -576,3 +576,40 @@ func TestGitHubAddressSurvivesARestart(t *testing.T) {
 		t.Fatalf("with an address that is not GitHub's: %q", body)
 	}
 }
+
+// Storage refuses one piece several times in a row, more than a piece used to be tried. The piece
+// is tried again after a short wait each time, and the client gets the whole file.
+func TestRestorePieceRefusedSeveralTimes(t *testing.T) {
+	file := randomBytes(4 * pieceSize)
+	var refused atomic.Int32
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", 2*pieceSize)) && refused.Load() < failTries {
+			refused.Add(1)
+			http.Error(w, "slow down", http.StatusServiceUnavailable)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	_, body := get(t, res["signed_download_url"].(string))
+	if !bytes.Equal(body, file) {
+		t.Fatalf("got %d bytes, want %d", len(body), len(file))
+	}
+	if n := refused.Load(); n != failTries {
+		t.Errorf("storage refused the piece %d times, want %d", n, failTries)
+	}
+}

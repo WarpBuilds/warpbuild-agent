@@ -28,15 +28,19 @@ const (
 	downloadSlots = 16
 	// Bytes from storage are read limitChunk at a time. With a download limit, there is a pause in between.
 	limitChunk = 256 << 10
-	// A piece is asked for at most pieceTries times: again when a try fails, and next to a try
-	// that is slow. Some connections to storage are many times slower than the rest, and the
-	// cache step gives up on a download after 5 seconds with no data.
-	pieceTries = 3
+	// A try that is slow gets up to slowTries more next to it: some connections to storage are
+	// many times slower than the rest, and the cache step gives up on a download after 5 seconds
+	// with no data. A try that fails is made again up to failTries times, after a wait that
+	// doubles from failWait. A piece that still fails ends the download, and the client gets a
+	// short file.
+	slowTries = 2
+	failTries = 4
 	// A try is slow when it takes slowFactor times as long as pieces usually do, and never
 	// before minSlowAfter. Measuring against the usual time keeps a network that is slow as a
 	// whole from having every piece fetched twice.
 	slowFactor   = 2
 	minSlowAfter = 1500 * time.Millisecond
+	failWait     = 100 * time.Millisecond
 	// windowTime is how long the pieces in flight of one download may take to arrive together.
 	windowTime = 2 * time.Second
 	// A download always may keep 2 fetched pieces waiting for its client. Every piece more comes
@@ -305,7 +309,7 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 		status int
 		err    error
 	}
-	results := make(chan result, pieceTries)
+	results := make(chan result, 1+slowTries+failTries)
 	try := func() {
 		go func() {
 			data, total, status, err := s.fetchPieceOnce(ctx, link, from, to)
@@ -318,29 +322,40 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 	slow := time.NewTimer(slowAfter)
 	defer slow.Stop()
 
-	for tries, running := 1, 1; ; {
+	// retry is when to make a failed try again; nil while none is due.
+	var retry <-chan time.Time
+	for slows, fails, running := 0, 0, 1; ; {
 		select {
 		case r := <-results:
 			running--
-			if r.err == nil || r.status == http.StatusRequestedRangeNotSatisfiable {
+			if r.err == nil || r.status == http.StatusRequestedRangeNotSatisfiable || r.status == http.StatusPreconditionFailed {
 				if r.err == nil && to-from+1 == pieceSize {
 					// A running average over the last few full pieces.
 					s.pieceTime.Store((7*s.pieceTime.Load() + int64(time.Since(began))) / 8)
 				}
 				return r.data, r.total, r.status, r.err
 			}
-			if ctx.Err() == nil && tries < pieceTries {
-				log.Logger().Warnf("transparent cache: bytes %d-%d from storage failed, try %d: %v", from, to, tries, r.err)
-				try()
-				tries, running = tries+1, running+1
-			} else if running == 0 {
+			fails++
+			if ctx.Err() == nil && fails <= failTries {
+				log.Logger().Warnf("transparent cache: bytes %d-%d from storage failed, try %d: %v", from, to, fails, r.err)
+				if running == 0 && retry == nil {
+					retry = time.After(failWait << (fails - 1))
+				}
+			} else if running == 0 && retry == nil {
 				return nil, 0, r.status, r.err
 			}
-		case <-slow.C:
-			if tries < pieceTries {
-				log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, tries+1)
+		case <-retry:
+			retry = nil
+			if running == 0 {
 				try()
-				tries, running = tries+1, running+1
+				running++
+			}
+		case <-slow.C:
+			if slows < slowTries {
+				slows++
+				log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, slows+1)
+				try()
+				running++
 				slow.Reset(slowAfter)
 			}
 		}
