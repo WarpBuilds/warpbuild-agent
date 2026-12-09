@@ -479,7 +479,8 @@ func uploaded(w http.ResponseWriter, id string) {
 
 // putPart sends block number block to storage as small parts, all at once, and records their
 // ETags. A block of actions/cache is at most partSize. The one PUT of a whole file can be bigger,
-// and is cut into as many small parts as it needs.
+// and is cut into as many small parts as it needs. The last block of a file is cut too: R2 refuses
+// an upload whose last part is bigger than the others.
 func (s *server) putPart(ctx context.Context, e *entry, block int, body io.Reader, size int64) error {
 	if size < 0 || block > 1 && size > partSize {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
@@ -742,9 +743,9 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Commit only a whole file: no part missing, and as many bytes as the client says the file
-	// has. A file that is cut short must never become a cache entry. A block that is not a whole
-	// partSize fills fewer than splitParts numbers, so a gap may follow a short part, up to the
-	// next block's first number.
+	// has. A file that is cut short must never become a cache entry. Storage wants every part but
+	// the last to be the same size. A block smaller than partSize fills fewer than splitParts
+	// numbers, so after its last part the next number may be the next block's first one.
 	var parts []proxy.S3CompletedPart
 	var stored int64
 	numbers := slices.Sorted(maps.Keys(e.parts))
@@ -753,9 +754,12 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		if i > 0 {
 			prev := numbers[i-1]
 			want = prev + 1
-			if e.sizes[prev] < smallPart {
-				// The first number of the next block.
-				want = (prev-1)/splitParts*splitParts + splitParts + 1
+			if e.sizes[prev] != e.sizes[numbers[0]] {
+				fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has part %d of %d bytes before its last part", req.Key, prev, e.sizes[prev]))
+				return
+			}
+			if next := (prev-1)/splitParts*splitParts + splitParts + 1; n == next {
+				want = n
 			}
 		}
 		if n != want {

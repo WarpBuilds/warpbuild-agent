@@ -218,8 +218,22 @@ func TestSaveToolkit(t *testing.T) {
 	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
 
 	finishSave(t, backend, base, fmt.Sprintf(`"%d"`, partSize+20<<20), bytes.Join(blocks, nil))
-	// Each block is sent as parts of smallPart: the first fills 1 to 4, the second 5 and 6.
+	// Each block is sent as parts of smallPart: the first fills 1 to 4, the last 5 and 6.
 	wantEqualParts(t, backend, 5)
+}
+
+// Blocks smaller than partSize but a whole number of small parts (CACHE_UPLOAD_CHUNK_SIZE of 32 MiB)
+// leave a gap in part numbers after each block, and still save.
+func TestSaveToolkitSmallerBlocks(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+	blocks := [][]byte{randomBytes(2 * smallPart), randomBytes(2 * smallPart), randomBytes(3 << 20)}
+	for i, b := range blocks {
+		id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+		put(t, uploadURL+"&comp=block&blockid="+id, b)
+	}
+	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
+	finishSave(t, backend, base, fmt.Sprintf(`"%d"`, 4*smallPart+3<<20), bytes.Join(blocks, nil))
+	wantEqualParts(t, backend, 4)
 }
 
 // BuildKit: 1 MiB blocks one after another. size_bytes is a number.
