@@ -21,7 +21,7 @@ var (
 	ErrNotFound       = errors.New("not in the cache")
 	ErrDigestMismatch = errors.New("data does not match its digest")
 	ErrTooLarge       = errors.New("blob is too large")
-	// A lazily fetched disk's reads fail once its read token expires, and ext4 may then go read-only.
+	// The disk's reads can fail while its saved layers are still being fetched, and ext4 may then go read-only.
 	ErrDiskFailed = errors.New("the cache disk failed")
 )
 

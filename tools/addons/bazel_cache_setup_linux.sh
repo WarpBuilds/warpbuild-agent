@@ -71,7 +71,7 @@ EOF
 $sudo_cmd mkdir -p "$(dirname "$unit_file")" || skip "cannot create the unit folder"
 $sudo_cmd install -m 0644 "$work/unit" "$unit_file" || skip "cannot install $unit"
 $sudo_cmd "$systemctl_cmd" daemon-reload || skip "systemctl daemon-reload failed"
-# fstrim would be slow on the lazily fetched cache disk, and the save would store every block it trims.
+# fstrim would trim the whole cache disk, and the save would store every block it trims.
 if ! out="$($sudo_cmd "$systemctl_cmd" mask --runtime --now fstrim.timer fstrim.service 2>&1)"; then
   log "WARNING: could not stop fstrim, which would trim the cache disk slowly: $(printf '%s' "$out" | tr '\n' ' ')"
 fi

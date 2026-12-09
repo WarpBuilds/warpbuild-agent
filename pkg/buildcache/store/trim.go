@@ -17,7 +17,7 @@ const (
 	prefixes  = 256
 )
 
-// Walking a lazy disk is slow; a random start lets trims cut short by ctx cover the cache over many jobs.
+// A random start lets trims cut short by ctx cover the cache over many jobs.
 func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, err error) {
 	return trim(ctx, root, cutoff, rand.IntN(prefixes), os.Lstat)
 }
