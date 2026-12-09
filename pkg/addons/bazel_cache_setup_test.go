@@ -302,3 +302,27 @@ func TestBazelCacheSetupSkips(t *testing.T) {
 		})
 	}
 }
+
+func TestBazelCacheSetupSkipsWhenBackendCoreSaysSo(t *testing.T) {
+	good := cacheServer(t)
+	for _, rc := range []string{otherRC, otherRC + block("1")} {
+		h := newHost(t, rc)
+
+		out := h.run(map[string]string{"FAKE_PORT": good, "WARPBUILD_BAZEL_CACHE_SKIP": "org_not_allowed"})
+
+		if !strings.Contains(out, "[bazel-cache] Bazel remote cache not configured: org_not_allowed\n") {
+			t.Fatalf("output:\n%s", out)
+		}
+		if got := h.read("etc/bazel.bazelrc"); got != otherRC {
+			t.Fatalf("bazelrc:\n%s", got)
+		}
+		if calls := h.systemctl(); calls != "" {
+			t.Fatalf("systemctl calls:\n%s", calls)
+		}
+		for _, f := range []string{"run/systemd/system/warpbuild-bazel-cache.service", "etc/warpbuild/bazel-cache.env"} {
+			if got := h.read(f); got != "" {
+				t.Fatalf("wrote %s:\n%s", f, got)
+			}
+		}
+	}
+}

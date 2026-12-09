@@ -2,7 +2,6 @@ package buildcache
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,43 +81,22 @@ func (s *served) clients(t *testing.T) (repb.CapabilitiesClient, repb.ContentAdd
 	return repb.NewCapabilitiesClient(conn), repb.NewContentAddressableStorageClient(conn), repb.NewActionCacheClient(conn)
 }
 
-func plainOptions(t *testing.T, b *fakeBackend) Options {
+func plainOptions(t *testing.T) Options {
 	t.Helper()
 	dir := t.TempDir()
 
-	return Options{
-		Backend: b.backend(), RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path, PlainDir: true,
-	}
-}
-
-func waitForStats(t *testing.T, opts Options, ok func(Stats) bool) {
-	t.Helper()
-	path := filepath.Join(opts.RunDir, statsFile)
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		st, err := readStats(path)
-		if err == nil && ok(st) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("stats = %+v, %v", st, err)
-		}
-	}
+	return Options{RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path, PlainDir: true}
 }
 
 func TestServe(t *testing.T) {
-	b := newFakeBackend(t, http.StatusOK)
-	release := b.holdAttaches(t)
-	opts := plainOptions(t, b)
+	opts := plainOptions(t)
 	s := startServe(t, opts)
 	caps, cas, ac := s.clients(t)
 	ctx := context.Background()
 
-	waitForStats(t, opts, func(st Stats) bool { return st.AttachError == errUnfinished.Error() })
 	if _, err := caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
-		t.Fatalf("GetCapabilities during the attach = %v", err)
+		t.Fatalf("GetCapabilities = %v", err)
 	}
-	release()
-	waitForStats(t, opts, func(st Stats) bool { return st.AttachError == "" })
 	time.Sleep(50 * time.Millisecond)
 	if _, err := os.Stat(opts.MountDir); !os.IsNotExist(err) {
 		t.Fatalf("the disk was mounted before any call: %v", err)
@@ -128,9 +106,6 @@ func TestServe(t *testing.T) {
 	missing, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{{Hash: d.HashString(), SizeBytes: d.Size}}})
 	if err != nil || len(missing.MissingBlobDigests) != 1 {
 		t.Fatalf("FindMissingBlobs = %v, %v", missing, err)
-	}
-	if n := b.attachCalls(); n != 1 {
-		t.Fatalf("%d attach requests", n)
 	}
 	resp, err := cas.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: []*repb.BatchUpdateBlobsRequest_Request{
 		{Digest: &repb.Digest{Hash: d.HashString(), SizeBytes: d.Size}, Data: out},
@@ -177,9 +152,13 @@ func TestServe(t *testing.T) {
 	}
 }
 
-func TestServeAfterARefusedAttach(t *testing.T) {
-	b := newFakeBackend(t, http.StatusForbidden)
-	opts := plainOptions(t, b)
+func TestServeAfterAFailedAttach(t *testing.T) {
+	opts := plainOptions(t)
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.MountDir = filepath.Join(file, "mnt")
 	opts.EnvFile = filepath.Join(t.TempDir(), "bazel-cache.env")
 	if err := os.WriteFile(opts.EnvFile, []byte("WRITE=true\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -190,23 +169,20 @@ func TestServeAfterARefusedAttach(t *testing.T) {
 	d := digest.Of([]byte("x"))
 	for range 2 {
 		_, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{{Hash: d.HashString(), SizeBytes: d.Size}}})
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "switch_off") {
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatalf("FindMissingBlobs = %v", err)
 		}
 	}
 	if _, err := caps.GetCapabilities(ctx, &repb.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("GetCapabilities = %v", err)
 	}
-	if n := b.attachCalls(); n != 1 {
-		t.Fatalf("%d attach requests", n)
-	}
-	if sent := (&console{path: opts.Console}).waitStats(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "switch_off") {
-		t.Fatalf("stats sent at the refusal = %+v", sent[0])
+	if sent := (&console{path: opts.Console}).waitStats(t, 1); !sent[0].Writer || !strings.Contains(sent[0].AttachError, "not a directory") {
+		t.Fatalf("stats sent at the failure = %+v", sent[0])
 	}
 }
 
 func TestServePutsTheBazelrcBack(t *testing.T) {
-	opts := plainOptions(t, newFakeBackend(t, http.StatusOK))
+	opts := plainOptions(t)
 	opts.Bazelrc = filepath.Join(t.TempDir(), "bazel.bazelrc")
 	if err := os.WriteFile(opts.Bazelrc, []byte(otherRC), 0o644); err != nil {
 		t.Fatal(err)
@@ -227,13 +203,5 @@ func TestServePutsTheBazelrcBack(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(opts.Bazelrc); string(got) != want {
 		t.Fatalf("after a restart, bazelrc:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestServeNeedsTheAgentSettings(t *testing.T) {
-	opts := plainOptions(t, newFakeBackend(t, http.StatusOK))
-	opts.Backend.Token = ""
-	if err := Serve(context.Background(), opts, &logs{}); err == nil {
-		t.Fatal("Serve ran without a runner token")
 	}
 }

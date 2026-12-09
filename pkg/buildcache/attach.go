@@ -11,25 +11,16 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
 
-const (
-	attachRequestTimeout = 10 * time.Second
-	deviceWait           = 45 * time.Second
-)
+const deviceWait = 45 * time.Second
 
 type gate struct {
-	ctx            context.Context
-	disk           Disk
-	backend        Backend
-	stats          *counters
-	root           string
-	console        string
-	log            log.ILogger
-	requestTimeout time.Duration
-	deviceWait     time.Duration
-
-	requestOnce sync.Once
-	requested   chan struct{}
-	requestErr  error
+	ctx        context.Context
+	disk       Disk
+	stats      *counters
+	root       string
+	console    string
+	log        log.ILogger
+	deviceWait time.Duration
 
 	once sync.Once
 	done chan struct{}
@@ -37,28 +28,16 @@ type gate struct {
 	err  error
 }
 
-func newGate(ctx context.Context, disk Disk, backend Backend, stats *counters, root, console string, logger log.ILogger) *gate {
-	g := &gate{
-		ctx: ctx, disk: disk, backend: backend, stats: stats, root: root, console: console, log: logger,
-		requestTimeout: attachRequestTimeout, deviceWait: deviceWait, requested: make(chan struct{}), done: make(chan struct{}),
-	}
+func newGate(ctx context.Context, disk Disk, stats *counters, root, console string, logger log.ILogger) *gate {
+	g := &gate{ctx: ctx, disk: disk, stats: stats, root: root, console: console, log: logger, deviceWait: deviceWait, done: make(chan struct{})}
 	if s := stats.snapshot(); s.AttachError != "" {
-		err := errors.New(s.AttachError)
-		g.requestOnce.Do(func() {
-			g.requestErr = err
-			close(g.requested)
-		})
 		g.once.Do(func() {
-			g.err = err
+			g.err = errors.New(s.AttachError)
 			close(g.done)
 		})
 	}
 
 	return g
-}
-
-func (g *gate) start() {
-	g.requestOnce.Do(func() { go g.request() })
 }
 
 func (g *gate) Store(ctx context.Context) (*store.Store, error) {
@@ -82,33 +61,10 @@ func (g *gate) wait(timeout time.Duration) {
 	}
 }
 
-func (g *gate) request() {
-	defer close(g.requested)
-	if mounted, err := g.disk.Mounted(); err == nil && mounted {
-		return
-	}
-	g.stats.attaching()
-	g.flush()
-	ctx, cancel := context.WithTimeout(g.ctx, g.requestTimeout)
-	resp, err := g.backend.attach(ctx)
-	cancel()
-	if err != nil {
-		g.requestErr = err
-		g.once.Do(func() { go g.attach() })
-
-		return
-	}
-	g.stats.update(func(s *Stats) { s.AttachError = "" })
-	g.flush()
-	g.log.Infof("attach %s: volume %s in %s", resp.Status, resp.VolumeID, resp.Region)
-}
-
 func (g *gate) attach() {
 	defer g.reportFailure()
 	defer close(g.done)
 	started := time.Now()
-	g.start()
-	<-g.requested
 	mounted, err := g.disk.Mounted()
 	if err == nil && !mounted {
 		err = g.mount()
@@ -150,9 +106,6 @@ func (g *gate) lost(err error) {
 }
 
 func (g *gate) mount() error {
-	if g.requestErr != nil {
-		return g.requestErr
-	}
 	g.stats.attaching()
 	g.flush()
 	ctx, cancel := context.WithTimeout(g.ctx, g.deviceWait)

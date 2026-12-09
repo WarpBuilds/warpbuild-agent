@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,7 +16,6 @@ import (
 
 type gateTest struct {
 	console   *console
-	backend   *fakeBackend
 	disk      *fakeDisk
 	statsPath string
 	stats     *counters
@@ -25,14 +23,12 @@ type gateTest struct {
 	logs      *logs
 }
 
-func newGateTest(t *testing.T, disk *fakeDisk, codes ...int) *gateTest {
+func newGateTest(t *testing.T, disk *fakeDisk) *gateTest {
 	t.Helper()
 	if disk.dir == "" {
 		disk.dir = filepath.Join(t.TempDir(), "mnt")
 	}
-	gt := &gateTest{
-		backend: newFakeBackend(t, codes...), console: newConsole(t), disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{},
-	}
+	gt := &gateTest{console: newConsole(t), disk: disk, statsPath: filepath.Join(t.TempDir(), statsFile), logs: &logs{}}
 	gt.restart(t)
 
 	return gt
@@ -45,11 +41,11 @@ func (gt *gateTest) restart(t *testing.T) {
 		t.Fatal(err)
 	}
 	gt.stats = stats
-	gt.gate = newGate(context.Background(), gt.disk, gt.backend.backend(), stats, filepath.Join(gt.disk.dir, storeDir), gt.console.path, gt.logs)
+	gt.gate = newGate(context.Background(), gt.disk, stats, filepath.Join(gt.disk.dir, storeDir), gt.console.path, gt.logs)
 }
 
 func TestAttachOnce(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
 
 	var wg sync.WaitGroup
 	stores := make([]*store.Store, 20)
@@ -74,9 +70,6 @@ func TestAttachOnce(t *testing.T) {
 			t.Fatalf("call %d: %v, %v", i, stores[i], errs[i])
 		}
 	}
-	if n := gt.backend.attachCalls(); n != 1 {
-		t.Fatalf("%d attach requests", n)
-	}
 	if mounts, _ := gt.disk.count(); mounts != 1 {
 		t.Fatalf("%d mounts", mounts)
 	}
@@ -90,98 +83,57 @@ func TestAttachOnce(t *testing.T) {
 	}
 }
 
-func TestARefusedRequestReportsBeforeAnyCall(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusForbidden)
-	gt.gate.start()
-	if sent := gt.console.waitStats(t, 1); !strings.Contains(sent[0].AttachError, "switch_off") {
-		t.Fatalf("stats sent at the refusal = %+v", sent[0])
-	}
-	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "switch_off") {
-		t.Fatalf("a call after the refusal = %v", err)
-	}
-	if mounts, _ := gt.disk.count(); mounts != 0 || gt.backend.attachCalls() != 1 {
-		t.Fatalf("%d mounts and %d attach requests, want 0 and 1", mounts, gt.backend.attachCalls())
-	}
-}
-
-func TestStartRequestsWithoutMounting(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
-	gt.gate.start()
-	gt.gate.start()
-	select {
-	case <-gt.gate.requested:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the attach was never requested")
-	}
+func TestNothingIsMountedBeforeTheFirstCall(t *testing.T) {
+	gt := newGateTest(t, &fakeDisk{})
 	time.Sleep(50 * time.Millisecond)
-	if mounts, _ := gt.disk.count(); mounts != 0 || gt.backend.attachCalls() != 1 {
-		t.Fatalf("%d mounts and %d attach requests before any call, want 0 and 1", mounts, gt.backend.attachCalls())
+	if mounts, _ := gt.disk.count(); mounts != 0 {
+		t.Fatalf("%d mounts before any call", mounts)
 	}
 	if s, err := readStats(gt.statsPath); err != nil || !s.idle() {
-		t.Fatalf("stats after the request = %+v, %v; want nothing to report", s, err)
+		t.Fatalf("stats before any call = %+v, %v; want nothing to report", s, err)
 	}
 	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
 		t.Fatalf("Store = %v, %v", st, err)
 	}
-	if mounts, _ := gt.disk.count(); mounts != 1 || gt.backend.attachCalls() != 1 {
-		t.Fatalf("after the first call: %d mounts and %d attach requests, want 1 and 1", mounts, gt.backend.attachCalls())
+	if mounts, _ := gt.disk.count(); mounts != 1 {
+		t.Fatalf("%d mounts after the first call", mounts)
 	}
 }
 
-func TestAttachRefused(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusForbidden)
+func TestAFailedAttachIsKept(t *testing.T) {
+	gt := newGateTest(t, &fakeDisk{err: errors.New("not the cache disk")})
 	for range 3 {
-		if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "switch_off") {
+		if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
 			t.Fatalf("Store = %v", err)
 		}
 	}
-	if n := gt.backend.attachCalls(); n != 1 {
-		t.Fatalf("a refusal was asked again: %d requests", n)
+	if mounts, _ := gt.disk.count(); mounts != 1 {
+		t.Fatalf("a failed mount was tried again: %d mounts", mounts)
 	}
-	if mounts, _ := gt.disk.count(); mounts != 0 {
-		t.Fatal("mounted a disk that was refused")
-	}
-	if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "switch_off") {
+	if s, _ := readStats(gt.statsPath); s.Attached || !strings.Contains(s.AttachError, "not the cache disk") {
 		t.Fatalf("stats = %+v", s)
 	}
-	if sent := gt.console.waitStats(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "switch_off") {
-		t.Fatalf("stats sent at the refusal = %+v", sent[0])
+	if sent := gt.console.waitStats(t, 1); sent[0].Attached || !strings.Contains(sent[0].AttachError, "not the cache disk") {
+		t.Fatalf("stats sent at the failure = %+v", sent[0])
 	}
 
 	gt.restart(t)
-	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "switch_off") {
+	if _, err := gt.gate.Store(context.Background()); err == nil || !strings.Contains(err.Error(), "not the cache disk") {
 		t.Fatalf("after a restart, Store = %v", err)
 	}
-	if n := gt.backend.attachCalls(); n != 1 {
-		t.Fatalf("a restarted cache serve asked again: %d requests", n)
+	if mounts, _ := gt.disk.count(); mounts != 1 {
+		t.Fatalf("a restarted cache serve mounted again: %d mounts", mounts)
 	}
 	time.Sleep(50 * time.Millisecond)
 	if n := len(gt.console.stats(t)); n != 1 {
-		t.Fatalf("a restarted cache serve sent the refusal again: %d sends", n)
-	}
-}
-
-func TestAttachRetriesWhatMayPass(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusOK)
-	if _, err := gt.gate.Store(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n := gt.backend.attachCalls(); n != 3 {
-		t.Fatalf("%d attach requests", n)
+		t.Fatalf("a restarted cache serve sent the failure again: %d sends", n)
 	}
 }
 
 func TestAttachGivesUp(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusBadGateway)
-	gt.gate.requestTimeout = 300 * time.Millisecond
-	_, err := gt.gate.Store(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "502") {
-		t.Fatalf("Store = %v", err)
-	}
-
-	gt = newGateTest(t, &fakeDisk{release: make(chan struct{})}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
 	gt.gate.deviceWait = 100 * time.Millisecond
-	_, err = gt.gate.Store(context.Background())
+	_, err := gt.gate.Store(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "no new disk appeared") {
 		t.Fatalf("Store = %v", err)
 	}
@@ -191,7 +143,7 @@ func TestAttachGivesUp(t *testing.T) {
 }
 
 func TestCallerStopsWaiting(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := gt.gate.Store(ctx); !errors.Is(err, context.DeadlineExceeded) {
@@ -204,7 +156,7 @@ func TestCallerStopsWaiting(t *testing.T) {
 }
 
 func TestRestartKeepsTheMountedDisk(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{})
 	if _, err := gt.gate.Store(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +166,8 @@ func TestRestartKeepsTheMountedDisk(t *testing.T) {
 	if st, err := gt.gate.Store(context.Background()); err != nil || st == nil {
 		t.Fatalf("after a restart: %v, %v", st, err)
 	}
-	if n := gt.backend.attachCalls(); n != 1 {
-		t.Fatalf("a restart asked to attach again: %d requests", n)
+	if mounts, _ := gt.disk.count(); mounts != 1 {
+		t.Fatalf("a restart mounted again: %d mounts", mounts)
 	}
 	if after, _ := readStats(gt.statsPath); after != before {
 		t.Fatalf("the restart changed the stats: %+v, was %+v", after, before)
@@ -223,18 +175,18 @@ func TestRestartKeepsTheMountedDisk(t *testing.T) {
 }
 
 func TestStoppingFailsLaterCalls(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{})
 	gt.gate.wait(time.Second)
 	if _, err := gt.gate.Store(context.Background()); err == nil {
 		t.Fatal("a call after the stop got a store")
 	}
-	if n := gt.backend.attachCalls(); n != 0 {
-		t.Fatalf("stopping attached: %d requests", n)
+	if mounts, _ := gt.disk.count(); mounts != 0 {
+		t.Fatalf("stopping mounted the disk: %d mounts", mounts)
 	}
 }
 
 func TestAnAttachInProgressCounts(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{release: make(chan struct{})})
 	done := make(chan error, 1)
 	go func() {
 		_, err := gt.gate.Store(context.Background())
@@ -267,7 +219,7 @@ func TestIdle(t *testing.T) {
 		{Hits: 1}:                      false,
 		{BytesWritten: 1}:              false,
 		{AttachMS: 5}:                  false,
-		{AttachError: "refused"}:       false,
+		{AttachError: "timeout"}:       false,
 		{Attached: true}:               false,
 		{Misses: 1, EntriesTrimmed: 2}: false,
 	} {
@@ -281,7 +233,7 @@ func TestUsed(t *testing.T) {
 	for s, want := range map[Stats]bool{
 		{}: false,
 		{Attached: true, AttachMS: 900, Writer: true, TrimDays: 30, EntriesTrimmed: 4}: false,
-		{AttachError: "refused"}: false,
+		{AttachError: "timeout"}: false,
 		{Hits: 1}:                true,
 		{Misses: 1}:              true,
 		{BytesRead: 1}:           true,
@@ -294,7 +246,7 @@ func TestUsed(t *testing.T) {
 }
 
 func TestADiskFailureIsRecorded(t *testing.T) {
-	gt := newGateTest(t, &fakeDisk{}, http.StatusOK)
+	gt := newGateTest(t, &fakeDisk{})
 	st, err := gt.gate.Store(context.Background())
 	if err != nil {
 		t.Fatal(err)

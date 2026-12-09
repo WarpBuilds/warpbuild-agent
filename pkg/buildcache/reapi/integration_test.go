@@ -146,7 +146,7 @@ func dataCalls(ctx context.Context, c *client, d digest.Digest) map[string]func(
 }
 
 func TestUnattached(t *testing.T) {
-	_, addr := serve(t, disk{err: errors.New("the cache disk is not attached: backend-core refused the attach (403): switch_off")})
+	_, addr := serve(t, disk{err: errors.New("the cache disk is not attached: /dev/disk/by-path/pci-0000:00:06.0 did not appear: context deadline exceeded")})
 	c := dial(t, addr)
 	ctx := context.Background()
 
@@ -155,7 +155,7 @@ func TestUnattached(t *testing.T) {
 	}
 	for name, call := range dataCalls(ctx, c, digest.Of([]byte("x"))) {
 		err := call()
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "switch_off") {
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "did not appear") {
 			t.Errorf("%s = %v", name, err)
 		}
 	}

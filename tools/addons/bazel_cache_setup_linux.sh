@@ -7,6 +7,7 @@ sudo_cmd="${WARPBUILD_BAZEL_CACHE_SUDO-sudo}"
 agentd="${WARPBUILD_BAZEL_CACHE_AGENTD:-/usr/local/bin/warpbuild-agentd}"
 systemctl_cmd="${WARPBUILD_BAZEL_CACHE_SYSTEMCTL:-systemctl}"
 wait_seconds="${WARPBUILD_BAZEL_CACHE_WAIT_SECONDS:-15}"
+skip_reason="${WARPBUILD_BAZEL_CACHE_SKIP:-}"
 
 unit=warpbuild-bazel-cache.service
 unit_file="$root/run/systemd/system/$unit"
@@ -40,6 +41,7 @@ skip() {
 
 work="$(mktemp -d)" || skip "no temporary directory"
 trap 'rm -rf "$work"' EXIT
+[ -z "$skip_reason" ] || skip "$skip_reason"
 
 case "$write" in
 true | false) ;;

@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,94 +33,6 @@ func (l *logs) String() string {
 	defer l.mu.Unlock()
 
 	return strings.Join(l.lines, "\n")
-}
-
-type fakeBackend struct {
-	srv *httptest.Server
-
-	mu       sync.Mutex
-	codes    []int
-	attaches int
-	hold     chan struct{}
-}
-
-const (
-	testRunner = "wr_test1"
-	testToken  = "header.payload.signature"
-)
-
-func newFakeBackend(t *testing.T, codes ...int) *fakeBackend {
-	t.Helper()
-	f := &fakeBackend{codes: codes}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.srv.Close)
-
-	return f
-}
-
-func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
-	prefix := "/api/v1/runners_instance/" + testRunner + "/build_cache/"
-	if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, prefix) {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	if r.Header.Get("Authorization") != "Bearer "+testToken {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"code":"invalid_token","description":"Failed to verify token"}`))
-		return
-	}
-	f.mu.Lock()
-	hold := f.hold
-	f.mu.Unlock()
-	if hold != nil && strings.TrimPrefix(r.URL.Path, prefix) == "attach" {
-		select {
-		case <-hold:
-		case <-r.Context().Done():
-			return
-		}
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	switch strings.TrimPrefix(r.URL.Path, prefix) {
-	case "attach":
-		code := f.codes[min(f.attaches, len(f.codes)-1)]
-		f.attaches++
-		w.WriteHeader(code)
-		switch {
-		case code == http.StatusOK:
-			_, _ = w.Write([]byte(`{"status":"requested","volume_id":"vol_1","region":"na-enam"}`))
-		case code < 500:
-			_, _ = w.Write([]byte(`{"code":"permission_denied","description":"Bazel cache is off for this organization","reason":"switch_off"}`))
-		default:
-			_, _ = w.Write([]byte("upstream unavailable"))
-		}
-	default:
-		w.WriteHeader(http.StatusNotFound)
-	}
-}
-
-func (f *fakeBackend) holdAttaches(t *testing.T) (release func()) {
-	t.Helper()
-	hold := make(chan struct{})
-	f.mu.Lock()
-	f.hold = hold
-	f.mu.Unlock()
-	var once sync.Once
-	release = func() { once.Do(func() { close(hold) }) }
-	t.Cleanup(release)
-
-	return release
-}
-
-func (f *fakeBackend) backend() Backend {
-	return Backend{HostURL: f.srv.URL + "/api/v1", RunnerID: testRunner, Token: testToken}
-}
-
-func (f *fakeBackend) attachCalls() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return f.attaches
 }
 
 type console struct{ path string }

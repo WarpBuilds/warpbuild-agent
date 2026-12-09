@@ -8,11 +8,11 @@ import (
 
 func TestReportLine(t *testing.T) {
 	c := newConsole(t)
-	if err := report(c.path, Stats{Attached: true, AttachMS: 900, Hits: 3, Writer: true, AttachError: "refused"}); err != nil {
+	if err := report(c.path, Stats{Attached: true, AttachMS: 900, Hits: 3, Writer: true, AttachError: "timeout"}); err != nil {
 		t.Fatal(err)
 	}
 	want := `warpbuild-bazel-cache-stats {"attached":true,"attach_ms":900,"hits":3,"misses":0,"bytes_read":0,` +
-		`"bytes_written":0,"entries_trimmed":0,"trim_days":0,"writer":true,"attach_error":"refused"}` + "\n"
+		`"bytes_written":0,"entries_trimmed":0,"trim_days":0,"writer":true,"attach_error":"timeout"}` + "\n"
 	if b, err := os.ReadFile(c.path); err != nil || string(b) != want {
 		t.Fatalf("the console has %q, %v; want %q, the line sandboxd reads", b, err, want)
 	}

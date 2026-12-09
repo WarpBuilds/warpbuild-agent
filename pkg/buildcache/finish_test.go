@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,19 +24,17 @@ const otherRC = "build --jobs=8\n"
 var used = Stats{Attached: true, AttachMS: 1200, Hits: 3, Misses: 4, BytesRead: 50, BytesWritten: 60}
 
 type finishTest struct {
-	backend *fakeBackend
-	opts    Options
-	disk    *fakeDisk
-	trim    trimFunc
-	aged    map[int][]string
+	opts Options
+	disk *fakeDisk
+	trim trimFunc
+	aged map[int][]string
 }
 
 func newFinishTest(t *testing.T, write string, stats Stats) *finishTest {
 	t.Helper()
 	t.Setenv("MAINPID", "")
 	t.Setenv("SERVICE_RESULT", "")
-	ft := &finishTest{backend: newFakeBackend(t, http.StatusOK), trim: store.Trim, aged: map[int][]string{}}
-	ft.opts = plainOptions(t, ft.backend)
+	ft := &finishTest{opts: plainOptions(t), trim: store.Trim, aged: map[int][]string{}}
 	dir := filepath.Dir(ft.opts.RunDir)
 	ft.opts.EnvFile = filepath.Join(dir, "bazel-cache.env")
 	ft.opts.Bazelrc = filepath.Join(dir, "bazel.bazelrc")
@@ -358,18 +355,6 @@ func TestFinishToldToStop(t *testing.T) {
 	}
 	if _, unmounts := ft.disk.count(); unmounts != 1 {
 		t.Fatalf("%d unmounts", unmounts)
-	}
-}
-
-func TestFinishNeedsNoSettings(t *testing.T) {
-	ft := newFinishTest(t, "true", used)
-	ft.opts.Backend = Backend{}
-	ft.run(t, context.Background())
-	if _, unmounts := ft.disk.count(); unmounts != 1 {
-		t.Fatalf("%d unmounts", unmounts)
-	}
-	if sent := ft.reported(t); len(sent) != 2 || sent[1].EntriesTrimmed != 2 {
-		t.Fatalf("reported %+v without the agent's settings, want the stats before and after the trim", sent)
 	}
 }
 

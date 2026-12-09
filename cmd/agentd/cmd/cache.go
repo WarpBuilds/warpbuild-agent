@@ -1,15 +1,11 @@
 package cmd
 
 import (
-	"encoding/json"
-	"errors"
-	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/spf13/cobra"
-	"github.com/warpbuilds/warpbuild-agent/pkg/app"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache"
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
@@ -23,16 +19,13 @@ var cacheCmd = &cobra.Command{
 
 var cacheServeCmd = &cobra.Command{
 	Use:   "serve",
-	Short: "Serve REAPI on 127.0.0.1; ask for the repo's cache disk at once and mount it on the first data call",
+	Short: "Serve REAPI on 127.0.0.1; mount the repo's cache disk on the first data call",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, err := cacheLogger()
 		if err != nil {
 			return err
 		}
 		opts := cacheFlags
-		if opts.Backend, err = cacheBackend(); err != nil {
-			return err
-		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
 
@@ -63,28 +56,6 @@ func cacheLogger() (log.ILogger, error) {
 	}
 
 	return lm.Logger(), nil
-}
-
-func cacheBackend() (buildcache.Backend, error) {
-	opts := &app.ApplicationOptions{SettingsFile: flags.settingsFile}
-	opts.ApplyDefaults()
-	b, err := os.ReadFile(opts.SettingsFile)
-	if err != nil {
-		return buildcache.Backend{}, err
-	}
-	var settings app.Settings
-	if err := json.Unmarshal(b, &settings); err != nil {
-		return buildcache.Backend{}, fmt.Errorf("parse %s: %w", opts.SettingsFile, err)
-	}
-	if settings.Agent == nil {
-		return buildcache.Backend{}, errors.New(opts.SettingsFile + " has no agent settings")
-	}
-
-	return buildcache.Backend{
-		HostURL:  settings.Agent.HostURL,
-		RunnerID: settings.Agent.ID,
-		Token:    settings.Agent.RunnerVerificationToken,
-	}, nil
 }
 
 func init() {
