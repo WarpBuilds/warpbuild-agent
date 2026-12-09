@@ -60,7 +60,7 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 			return
 		}
 		var urls []string
-		count := maxParts
+		count := maxParts * splitParts
 		if f.urls != 0 {
 			count = f.urls
 		}
@@ -103,13 +103,39 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 // file returns what storage holds after the commit: the committed parts joined in order.
 func (f *fakeBackend) file(t *testing.T) []byte {
 	var out []byte
+	last := int32(0)
 	for i, p := range f.committed {
-		if int(*p.PartNumber) != i+1 || *p.ETag != fmt.Sprintf(`"etag-%d"`, i+1) {
+		if *p.PartNumber <= last || *p.ETag != fmt.Sprintf(`"etag-%d"`, *p.PartNumber) {
 			t.Fatalf("committed part %d is wrong: number %d etag %s", i+1, *p.PartNumber, *p.ETag)
 		}
-		out = append(out, f.parts[i+1]...)
+		last = *p.PartNumber
+		out = append(out, f.parts[int(last)]...)
 	}
 	return out
+}
+
+// partSizes are the sizes of the committed parts, in order.
+func (f *fakeBackend) partSizes() []int {
+	var sizes []int
+	for _, p := range f.committed {
+		sizes = append(sizes, len(f.parts[int(*p.PartNumber)]))
+	}
+	return sizes
+}
+
+// wantEqualParts fails the test unless the committed parts are count parts of smallPart bytes and
+// a smaller last one. R2 refuses an upload whose parts but the last differ in size.
+func wantEqualParts(t *testing.T, f *fakeBackend, count int) {
+	t.Helper()
+	sizes := f.partSizes()
+	if len(sizes) != count+1 {
+		t.Fatalf("want %d parts of %d bytes and a smaller last one, got %v", count, smallPart, sizes)
+	}
+	for _, n := range sizes[:count] {
+		if n != smallPart {
+			t.Fatalf("want %d parts of %d bytes and a smaller last one, got %v", count, smallPart, sizes)
+		}
+	}
 }
 
 func twirp(t *testing.T, base, method, body string) (int, map[string]any) {
@@ -178,7 +204,7 @@ func finishSave(t *testing.T, backend *fakeBackend, base string, sizeBytes strin
 func TestSaveToolkit(t *testing.T) {
 	backend, base, uploadURL := startSave(t)
 
-	blocks := [][]byte{randomBytes(6 << 20), randomBytes(6 << 20), randomBytes(100)}
+	blocks := [][]byte{randomBytes(partSize), randomBytes(20 << 20)}
 	var wg sync.WaitGroup
 	for i := len(blocks) - 1; i >= 0; i-- {
 		wg.Add(1)
@@ -191,10 +217,9 @@ func TestSaveToolkit(t *testing.T) {
 	wg.Wait()
 	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
 
-	finishSave(t, backend, base, `"12583012"`, bytes.Join(blocks, nil))
-	if len(backend.committed) != 3 {
-		t.Fatalf("want one part per block, got %d parts", len(backend.committed))
-	}
+	finishSave(t, backend, base, fmt.Sprintf(`"%d"`, partSize+20<<20), bytes.Join(blocks, nil))
+	// Each block is sent as parts of smallPart: the first fills 1 to 4, the second 5 and 6.
+	wantEqualParts(t, backend, 5)
 }
 
 // BuildKit: 1 MiB blocks one after another. size_bytes is a number.
@@ -217,9 +242,7 @@ func TestSaveBuildKit(t *testing.T) {
 	put(t, uploadURL+"&comp=blocklist", nil)
 
 	finishSave(t, backend, base, "73400320", want)
-	if len(backend.committed) != 2 || len(backend.parts[1]) != partSize {
-		t.Fatalf("want a %d byte part and a small last part, got %d parts", partSize, len(backend.committed))
-	}
+	wantEqualParts(t, backend, 4)
 }
 
 // A small file comes as one PUT with no block id.
@@ -230,10 +253,11 @@ func TestSaveSinglePut(t *testing.T) {
 	finishSave(t, backend, base, "1000", want)
 }
 
-// Storage refuses a part more often than the server tries it, so the client's own retry of the
-// block has to get it stored. Every part but the last must still be exactly partSize: R2 refuses
-// an upload whose parts differ in size. The blocks do not divide a part evenly.
+// Storage refuses a part a few times; the server tries it again in the background until it is
+// stored. Every part but the last must still be exactly smallPart. The blocks do not divide a part
+// evenly.
 func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
+	fastPartRetries(t)
 	backend, base, uploadURL := startSave(t)
 	block := 5 << 20
 	blocks := 30
@@ -246,26 +270,24 @@ func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
 		binary.BigEndian.PutUint32(id[16:], uint32(i))
 		url := uploadURL + "&comp=block&blockid=" + base64.URLEncoding.EncodeToString(id)
 		url = strings.NewReplacer("-", "%2B", "_", "%2F").Replace(url)
-		if i == 12 { // the block that fills the first part
+		if i == 12 {
 			backend.mu.Lock()
-			backend.failPuts = 3
+			backend.failPuts = partTries - 1
 			backend.mu.Unlock()
-			req, _ := http.NewRequest(http.MethodPut, url, bytes.NewReader(data))
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil || resp.StatusCode == http.StatusCreated {
-				t.Fatalf("the block must fail while storage refuses its part: %v, %v", resp, err)
-			}
-			resp.Body.Close()
 		}
 		put(t, url, data)
 	}
 	put(t, uploadURL+"&comp=blocklist", nil)
 
 	finishSave(t, backend, base, fmt.Sprint(blocks*block), want)
-	if len(backend.committed) != 3 || len(backend.parts[1]) != partSize || len(backend.parts[2]) != partSize {
-		t.Fatalf("want two parts of %d bytes and a smaller last one, got %d parts of %d and %d bytes",
-			partSize, len(backend.committed), len(backend.parts[1]), len(backend.parts[2]))
-	}
+	wantEqualParts(t, backend, blocks*block/smallPart)
+}
+
+// fastPartRetries makes the retries of a part that storage refused quick, for a test.
+func fastPartRetries(t *testing.T) {
+	wait := partRetryWait
+	partRetryWait = time.Millisecond
+	t.Cleanup(func() { partRetryWait = wait })
 }
 
 // Two builds can export the same layer at once. The second save of a key is told it exists while

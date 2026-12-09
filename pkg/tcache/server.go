@@ -70,6 +70,7 @@ type server struct {
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // see downloadSlots
 	budget    chan struct{} // see downloadBudget
+	buffers   chan struct{} // see uploadBuffers
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
 	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
@@ -163,7 +164,7 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), buffers: make(chan struct{}, uploadBuffers), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u

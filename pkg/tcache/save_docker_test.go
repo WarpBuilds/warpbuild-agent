@@ -79,6 +79,7 @@ func wantDrops(t *testing.T, path string, reasons ...string) {
 // committed, the reason is noted, and the build's cache index is not saved either: it would list
 // the layer that is missing.
 func TestDockerSaveGivenUpWhenStorageRefuses(t *testing.T) {
+	fastPartRetries(t)
 	backend := newFakeBackend(t)
 	drops := filepath.Join(t.TempDir(), "drops")
 	base := dockerServer(t, backend, drops)
@@ -158,7 +159,7 @@ func TestDockerSaveWhenTheCacheServiceFails(t *testing.T) {
 // A Docker save over the limit is answered as done and noted with its own reason.
 func TestDockerSaveOverTheLimit(t *testing.T) {
 	backend := newFakeBackend(t)
-	backend.urls = 1 // room for one part of 64 MiB, so a 130 MiB layer is over the limit
+	backend.urls = 1 // room for one part, so a 130 MiB layer is over the limit
 	drops := filepath.Join(t.TempDir(), "drops")
 	base := dockerServer(t, backend, drops)
 
@@ -236,7 +237,10 @@ func TestDockerSaveStoresTheLastPartBeforeTheFinalize(t *testing.T) {
 	}
 	put(t, uploadURL+"&comp=blocklist", nil)
 	backend.mu.Lock()
-	stored := len(backend.parts[1]) + len(backend.parts[2])
+	stored := 0
+	for _, p := range backend.parts {
+		stored += len(p)
+	}
 	backend.mu.Unlock()
 	if stored != 70<<20 {
 		t.Fatalf("after the block list storage holds %d bytes, want %d", stored, 70<<20)
