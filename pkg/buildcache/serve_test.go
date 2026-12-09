@@ -29,7 +29,7 @@ func startServe(t *testing.T, opts Options) *served {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &served{opts: opts, cancel: cancel, done: make(chan error, 1), logs: &logs{}}
-	go func() { s.done <- Serve(ctx, opts, s.logs) }()
+	go func() { s.done <- serve(ctx, opts, dirDisk{dir: opts.MountDir}, s.logs) }()
 	t.Cleanup(func() { s.stop(t) })
 	const serving = "serving the Bazel cache on 127.0.0.1:"
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -85,8 +85,15 @@ func plainOptions(t *testing.T) Options {
 	t.Helper()
 	dir := t.TempDir()
 
-	return Options{RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path, PlainDir: true}
+	return Options{RunDir: filepath.Join(dir, "run"), MountDir: filepath.Join(dir, "mnt"), Console: newConsole(t).path}
 }
+
+type dirDisk struct{ dir string }
+
+func (dirDisk) Mounted() (bool, error)        { return false, nil }
+func (d dirDisk) Mount(context.Context) error { return os.MkdirAll(d.dir, 0o755) }
+func (d dirDisk) Usage() (float64, error)     { return usage(d.dir) }
+func (dirDisk) Unmount() error                { return nil }
 
 func TestServe(t *testing.T) {
 	opts := plainOptions(t)

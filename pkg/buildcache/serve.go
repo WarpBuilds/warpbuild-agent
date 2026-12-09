@@ -32,18 +32,27 @@ type Options struct {
 	EnvFile  string
 	Bazelrc  string
 	Console  string
-	PlainDir bool
+}
+
+func HostOptions() Options {
+	return Options{
+		RunDir:   "/run/warpbuild-bazel-cache",
+		MountDir: "/mnt/warpbuild-cache",
+		EnvFile:  "/etc/warpbuild/bazel-cache.env",
+		Bazelrc:  "/etc/bazel.bazelrc",
+		Console:  "/dev/ttyS0",
+	}
 }
 
 func (o Options) disk() Disk {
-	if o.PlainDir {
-		return dirDisk{dir: o.MountDir}
-	}
-
 	return newBlockDisk(o.MountDir)
 }
 
 func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
+	return serve(ctx, opts, opts.disk(), logger)
+}
+
+func serve(ctx context.Context, opts Options, disk Disk, logger log.ILogger) error {
 	if err := os.MkdirAll(opts.RunDir, 0o755); err != nil {
 		return err
 	}
@@ -54,7 +63,7 @@ func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
 	if w, err := writer(opts.EnvFile); err == nil {
 		stats.update(func(s *Stats) { s.Writer = w })
 	}
-	g := newGate(ctx, opts.disk(), stats, filepath.Join(opts.MountDir, storeDir), opts.Console, logger)
+	g := newGate(ctx, disk, stats, filepath.Join(opts.MountDir, storeDir), opts.Console, logger)
 	gs := reapi.New(g, stats).GRPC()
 
 	portPath := filepath.Join(opts.RunDir, portFile)

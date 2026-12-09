@@ -65,10 +65,10 @@ func (h *fakeHost) addDisk(name string) {
 	}
 }
 
-func (h *fakeHost) plug(name string) {
+func (h *fakeHost) plug() {
 	h.t.Helper()
-	h.addDisk(name)
-	if err := os.Symlink("../../"+name, h.disk.byPath); err != nil {
+	h.addDisk("vdc")
+	if err := os.Symlink("../../vdc", h.disk.byPath); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -128,7 +128,7 @@ func TestMountWaitsForTheDisk(t *testing.T) {
 	h.addDisk("vdb")
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		h.plug("vdc")
+		h.plug()
 	}()
 	if err := h.mountIn(t, 5*time.Second); err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func TestMountTimesOut(t *testing.T) {
 
 func TestMountKeepsTheCache(t *testing.T) {
 	h := newFakeHost(t)
-	h.plug("vdc")
+	h.plug()
 	h.blkid, h.blkidCode = "DEVNAME=/dev/vdc\nLABEL=wb-cache\nUUID=8c1f\nVERSION=1.0\nTYPE=ext4\nUSAGE=filesystem\n", 0
 	if err := h.mountIn(t, time.Second); err != nil {
 		t.Fatal(err)
@@ -164,7 +164,7 @@ func TestMountKeepsTheCache(t *testing.T) {
 
 func TestMountRemakesACacheThatWillNotMount(t *testing.T) {
 	h := newFakeHost(t)
-	h.plug("vdc")
+	h.plug()
 	h.blkid, h.blkidCode, h.failMount = "LABEL=wb-cache\nTYPE=ext4\n", 0, 1
 	if err := h.mountIn(t, time.Second); err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestMountRefusesWhatIsNotTheCache(t *testing.T) {
 		"other ext4":      "LABEL=data\nTYPE=ext4\n",
 	} {
 		h := newFakeHost(t)
-		h.plug("vdc")
+		h.plug()
 		h.blkid, h.blkidCode = blkid, 0
 		err := h.mountIn(t, time.Second)
 		if err == nil || !strings.Contains(err.Error(), "not the cache") {
@@ -206,7 +206,7 @@ func TestMountRefusesADiskInUse(t *testing.T) {
 		},
 	} {
 		h := newFakeHost(t)
-		h.plug("vdc")
+		h.plug()
 		setup(h)
 		err := h.mountIn(t, time.Second)
 		if err == nil || !strings.Contains(err.Error(), "is in use") {
@@ -217,7 +217,7 @@ func TestMountRefusesADiskInUse(t *testing.T) {
 		}
 	}
 	h := newFakeHost(t)
-	h.plug("vdc")
+	h.plug()
 	h.addDisk("vdca")
 	h.setMounts(rootMount + "40 22 252:48 / /data rw - ext4 " + h.dev("vdca") + " rw\n")
 	if err := h.mountIn(t, time.Second); err != nil {

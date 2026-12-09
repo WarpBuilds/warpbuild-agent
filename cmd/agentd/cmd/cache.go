@@ -10,8 +10,6 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
 
-var cacheFlags buildcache.Options
-
 var cacheCmd = &cobra.Command{
 	Use:   "cache",
 	Short: "Runs the job's Bazel remote cache",
@@ -25,11 +23,10 @@ var cacheServeCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		opts := cacheFlags
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
 
-		return buildcache.Serve(ctx, opts, logger)
+		return buildcache.Serve(ctx, buildcache.HostOptions(), logger)
 	},
 }
 
@@ -41,11 +38,10 @@ var cacheFinishCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		opts := cacheFlags
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
 
-		return buildcache.Finish(ctx, opts, logger)
+		return buildcache.Finish(ctx, buildcache.HostOptions(), logger)
 	},
 }
 
@@ -59,13 +55,6 @@ func cacheLogger() (log.ILogger, error) {
 }
 
 func init() {
-	f := cacheCmd.PersistentFlags()
-	f.StringVar(&cacheFlags.RunDir, "run-dir", "/run/warpbuild-bazel-cache", "where the port and stats files live")
-	f.StringVar(&cacheFlags.MountDir, "mount-dir", "/mnt/warpbuild-cache", "where the cache disk is mounted")
-	f.StringVar(&cacheFlags.EnvFile, "env-file", "/etc/warpbuild/bazel-cache.env", "the setup script's settings, with WRITE=true for jobs whose disk is saved")
-	f.StringVar(&cacheFlags.Bazelrc, "bazelrc", "/etc/bazel.bazelrc", "the bazelrc whose cache block cache finish removes")
-	f.StringVar(&cacheFlags.Console, "console", "/dev/ttyS0", "the serial console the stats are printed on, for sandboxd to read when the VM stops")
-	f.BoolVar(&cacheFlags.PlainDir, "plain-dir", false, "serve --mount-dir as a plain directory: no disk to find, format or mount")
 	cacheCmd.AddCommand(cacheServeCmd, cacheFinishCmd)
 	rootCmd.AddCommand(cacheCmd)
 }

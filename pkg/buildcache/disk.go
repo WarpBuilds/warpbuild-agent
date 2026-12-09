@@ -19,13 +19,6 @@ type Disk interface {
 	Unmount() error
 }
 
-type dirDisk struct{ dir string }
-
-func (dirDisk) Mounted() (bool, error)        { return false, nil }
-func (d dirDisk) Mount(context.Context) error { return os.MkdirAll(d.dir, 0o755) }
-func (d dirDisk) Usage() (float64, error)     { return usage(d.dir) }
-func (dirDisk) Unmount() error                { return nil }
-
 type command func(ctx context.Context, name string, args ...string) (out []byte, code int, err error)
 
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, int, error) {
