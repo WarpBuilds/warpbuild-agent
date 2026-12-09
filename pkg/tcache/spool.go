@@ -146,11 +146,19 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 		received += b.size
 	}
 	allSpooled := len(e.parts) == 0
+	sendErr := e.sendErr
 	e.sentMu.Unlock()
+	if sendErr != nil {
+		// Storage already refused a part: the save cannot be committed.
+		s.removeSpooled(e)
+		twirpError(w, r, http.StatusInternalServerError, "internal", textRefused, sendErr)
+		return
+	}
 	for _, size := range e.sizes {
 		received += size
 	}
 	if want := strings.Trim(string(req.SizeBytes), `"`); want != "" && want != "null" && want != strconv.FormatInt(received, 10) {
+		s.removeSpooled(e)
 		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, received, want))
 		return
 	}
@@ -160,8 +168,10 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 	finalized(w, s.saved.Add(1))
 
 	s.pending.Add(1)
+	e.committing.Store(true)
 	go func() {
 		defer s.pending.Add(-1)
+		defer e.committing.Store(false)
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		rec := httptest.NewRecorder()
@@ -232,6 +242,9 @@ func (s *server) waitSaves(w http.ResponseWriter, r *http.Request) {
 // empties it: the blocks of the last server's saves can no longer be sent.
 func spoolDirFor() string {
 	dir := os.TempDir() + "/warpbuild-transparent-cache"
+	if left, _ := os.ReadDir(dir); len(left) > 0 {
+		log.Logger().Errorf("transparent cache: the cache server started again with %d blocks of saves still on disk. Saves answered before the restart may not be in storage", len(left))
+	}
 	os.RemoveAll(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Logger().Errorf("transparent cache: saves go straight to storage, no folder for them on disk: %v", err)

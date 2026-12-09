@@ -93,6 +93,9 @@ type entry struct {
 	// spooled is the blocks of actions/cache that were written to disk and go to storage from
 	// there, by block number. Guarded by sentMu.
 	spooled map[int]spooledBlock
+	// committing is set while a save that was answered early is committed in the background. A
+	// new save never sweeps it away.
+	committing atomic.Bool
 
 	// active is when the client last sent something for this upload, in Unix nanoseconds.
 	active atomic.Int64
@@ -315,7 +318,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	// exists: the first upload stores it.
 	if id, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
 		v, ok := s.entries.Load(id)
-		if ok && time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter {
+		if ok && (v.(*entry).committing.Load() || time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter) {
 			twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 			return
 		}
@@ -329,7 +332,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	// An upload that its client gave up long ago still holds the blocks it had collected, up to
 	// one part of them. Each new save drops those, so a job with many saves does not pile them up.
 	s.entries.Range(func(id, v any) bool {
-		if e := v.(*entry); time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
+		if e := v.(*entry); !e.committing.Load() && time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
 			s.removeSpooled(e)
 			s.entries.Delete(id)
 			s.entryIDs.CompareAndDelete(entryKey(e.key, e.version), id)

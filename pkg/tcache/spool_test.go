@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // startSpooledSave starts a save on a server that writes saves to dir before storage has them.
@@ -102,13 +103,15 @@ func TestSpooledSaveAndLocalRestore(t *testing.T) {
 	}
 }
 
-// A save that storage refuses after it was answered is not kept, and its blocks leave the disk.
+// A save whose commit fails after it was answered is not kept, and its blocks leave the disk.
 func TestSpooledSaveFailsInBackground(t *testing.T) {
-	fastPartRetries(t)
+	wait := saveRetryWait
+	saveRetryWait = time.Millisecond
+	t.Cleanup(func() { saveRetryWait = wait })
 	dir := t.TempDir()
 	backend, base, uploadURL := startSpooledSave(t, dir)
 	backend.mu.Lock()
-	backend.failPuts = 1 << 20
+	backend.failCommit = true
 	backend.mu.Unlock()
 	blocks := [][]byte{randomBytes(20 << 20)}
 	sendBlocks(t, uploadURL, blocks)
@@ -121,10 +124,30 @@ func TestSpooledSaveFailsInBackground(t *testing.T) {
 		t.Fatalf("wait-saves: %s", got)
 	}
 	if backend.saved {
-		t.Fatalf("a save storage refused was committed")
+		t.Fatalf("a save whose commit failed was kept")
 	}
 	if _, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v1"}`); res["ok"] != false {
 		t.Fatalf("a save that failed was restored: %v", res)
+	}
+	if n := spooledFiles(t, dir); n != 0 {
+		t.Fatalf("%d blocks left on disk", n)
+	}
+}
+
+// A save whose part storage already refused is refused at the finalize, while the client can say so.
+func TestSpooledSaveRefusedPart(t *testing.T) {
+	fastPartRetries(t)
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	backend.mu.Lock()
+	backend.failPuts = 1 << 20
+	backend.mu.Unlock()
+	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
+	// The part is tried partTries times, a few milliseconds apart.
+	time.Sleep(time.Second)
+	status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
+	if status != http.StatusInternalServerError {
+		t.Fatalf("finalize: status %d, %v", status, res)
 	}
 	if n := spooledFiles(t, dir); n != 0 {
 		t.Fatalf("%d blocks left on disk", n)

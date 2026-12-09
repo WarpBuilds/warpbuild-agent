@@ -38,6 +38,8 @@ type fakeBackend struct {
 	reserveFails int
 	// urls is how many part addresses a reserve hands out, maxParts when 0.
 	urls int
+	// failCommit answers every commit with an error.
+	failCommit bool
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -91,8 +93,12 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		var req proxy.CommitCacheRequest
 		json.NewDecoder(r.Body).Decode(&req)
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.failCommit {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		f.committed, f.saved = req.Parts, true
-		f.mu.Unlock()
 		fmt.Fprint(w, `{}`)
 	})
 	f.Server = httptest.NewServer(mux)
