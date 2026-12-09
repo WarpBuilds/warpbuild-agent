@@ -90,6 +90,9 @@ type entry struct {
 	sendErr   error
 	sentParts map[int]string
 	sentSizes map[int]int64
+	// spooled is the blocks of actions/cache that were written to disk and go to storage from
+	// there, by block number. Guarded by sentMu.
+	spooled map[int]spooledBlock
 
 	// active is when the client last sent something for this upload, in Unix nanoseconds.
 	active atomic.Int64
@@ -317,6 +320,9 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The earlier upload was given up. Its parts are left to storage's own clean-up.
+		if ok {
+			s.removeSpooled(v.(*entry))
+		}
 		s.entries.Delete(id)
 		s.entryIDs.Delete(entryKey(req.Key, req.Version))
 	}
@@ -324,6 +330,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	// one part of them. Each new save drops those, so a job with many saves does not pile them up.
 	s.entries.Range(func(id, v any) bool {
 		if e := v.(*entry); time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
+			s.removeSpooled(e)
 			s.entries.Delete(id)
 			s.entryIDs.CompareAndDelete(entryKey(e.key, e.version), id)
 		}
@@ -412,7 +419,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		if err = s.flushFullParts(r.Context(), e); err == nil && e.buf.Len() > 0 {
 			err = s.flush(r.Context(), e, e.buf.Len())
 		}
-		if err == nil {
+		if err == nil && !e.isSpooled() {
 			err = waitSent(e)
 		}
 		e.complete = err == nil
@@ -425,10 +432,10 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 		case len(blockID) == 48:
 			// actions/cache: 36-char uuid + 12-digit index. Big blocks, many at once: each block
-			// is one part and is streamed straight through.
+			// is written to disk and sent from there (see spool.go), or sent directly.
 			var index int
 			if index, err = strconv.Atoi(string(blockID[36:])); err == nil {
-				err = s.putPart(r.Context(), e, index+1, r.Body, r.ContentLength)
+				err = s.putOrSpool(r.Context(), e, index+1, r.Body, r.ContentLength)
 			}
 		case len(blockID) == 64:
 			// BuildKit: index is big-endian at bytes 16-19.
@@ -438,7 +445,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	case "":
 		// The whole file in one PUT.
-		if err = s.putPart(r.Context(), e, 1, r.Body, r.ContentLength); err == nil {
+		if err = s.putOrSpool(r.Context(), e, 1, r.Body, r.ContentLength); err == nil {
 			e.mu.Lock()
 			e.complete = true
 			e.mu.Unlock()
@@ -614,6 +621,14 @@ func (s *server) flush(_ context.Context, e *entry, n int) error {
 	part := e.nextPart
 	e.nextPart++
 	e.buf.Next(n)
+	s.sendLater(e, part, data)
+	return nil
+}
+
+// sendLater sends one part to storage in the background and records it for waitSent. The caller
+// has taken a place in s.buffers; it is given back when the part is sent.
+func (s *server) sendLater(e *entry, part int, data []byte) {
+	n := len(data)
 	e.sending.Add(1)
 	go func() {
 		defer e.sending.Done()
@@ -644,7 +659,6 @@ func (s *server) flush(_ context.Context, e *entry, n int) error {
 		}
 		e.sentParts[part], e.sentSizes[part] = etag, int64(n)
 	}()
-	return nil
 }
 
 // waitSent waits for the parts that flush sends in the background, and records them. The caller
@@ -734,10 +748,31 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	if err == nil && e.buf.Len() > 0 {
 		err = s.flush(r.Context(), e, e.buf.Len())
 	}
-	if err == nil {
-		err = waitSent(e)
-	}
 	if err != nil {
+		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
+		return
+	}
+	if e.isSpooled() {
+		s.finishInBackground(w, r, e, req, id)
+		return
+	}
+	s.commitLocked(w, r, e, req, id)
+}
+
+// commitLocked waits for the parts in the background and commits the entry at backend-cache. The
+// caller holds e.mu.
+func (s *server) commitLocked(w http.ResponseWriter, r *http.Request, e *entry, req twirpRequest, id any) {
+	fail := func(status int, code, text, reason string, err error) {
+		if !e.docker {
+			twirpError(w, r, status, code, text, err)
+			return
+		}
+		s.dropLocked(e, reason, err)
+		s.entries.Delete(id)
+		s.entryIDs.CompareAndDelete(entryKey(req.Key, req.Version), id)
+		finalized(w, s.saved.Add(1))
+	}
+	if err := waitSent(e); err != nil {
 		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
 		return
 	}

@@ -1,0 +1,162 @@
+package tcache
+
+import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+)
+
+// startSpooledSave starts a save on a server that writes saves to dir before storage has them.
+func startSpooledSave(t *testing.T, dir string) (*fakeBackend, string, string) {
+	t.Helper()
+	free, keepFree := spoolFreeMin, keepFreeMin
+	spoolFreeMin, keepFreeMin = 0, 0
+	t.Cleanup(func() { spoolFreeMin, keepFreeMin = free, keepFree })
+
+	backend := newFakeBackend(t)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token", SpoolDir: dir}))
+	t.Cleanup(srv.Close)
+	status, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	return backend, srv.URL, res["signed_upload_url"].(string)
+}
+
+// sendBlocks sends blocks the way actions/cache does, and its block list.
+func sendBlocks(t *testing.T, uploadURL string, blocks [][]byte) {
+	t.Helper()
+	for i, b := range blocks {
+		id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+		put(t, uploadURL+"&comp=block&blockid="+id, b)
+	}
+	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
+}
+
+// waitSaves asks the server to wait for its saves, as the agent does at the end of the job.
+func waitSavesAt(t *testing.T, base string) string {
+	t.Helper()
+	resp, err := http.Post(base+WaitSavesPath, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wait-saves: status %d: %s", resp.StatusCode, body)
+	}
+	return string(body)
+}
+
+func spooledFiles(t *testing.T, dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+// A save is answered once it is on disk, reaches storage in the background, and a restore of the
+// same key in the job is served from the copy on disk, whole and in ranges.
+func TestSpooledSaveAndLocalRestore(t *testing.T) {
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	blocks := [][]byte{randomBytes(partSize), randomBytes(20 << 20)}
+	file := bytes.Join(blocks, nil)
+	sendBlocks(t, uploadURL, blocks)
+
+	status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, len(file)))
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if got := waitSavesAt(t, base); !strings.Contains(got, "0 failed") {
+		t.Fatalf("wait-saves: %s", got)
+	}
+	if !bytes.Equal(backend.file(t), file) {
+		t.Fatalf("stored file differs from what was uploaded")
+	}
+	wantEqualParts(t, backend, 5)
+
+	// The fake backend has no /get: a restore that reached it would be a miss.
+	_, res = twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v1"}`)
+	if res["ok"] != true || res["matched_key"] != "k1" {
+		t.Fatalf("restore: %v", res)
+	}
+	url := res["signed_download_url"].(string)
+	if _, body := get(t, url); !bytes.Equal(body, file) {
+		t.Fatalf("restore: got %d bytes, want %d", len(body), len(file))
+	}
+	from := partSize - 5
+	if _, body := get(t, url, "x-ms-range", fmt.Sprintf("bytes=%d-", from)); !bytes.Equal(body, file[from:]) {
+		t.Fatalf("restore from byte %d: got %d bytes", from, len(body))
+	}
+	// Another version of the key is not this file.
+	if _, res = twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v2"}`); res["ok"] != false {
+		t.Fatalf("restore of another version: %v", res)
+	}
+}
+
+// A save that storage refuses after it was answered is not kept, and its blocks leave the disk.
+func TestSpooledSaveFailsInBackground(t *testing.T) {
+	fastPartRetries(t)
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	backend.mu.Lock()
+	backend.failPuts = 1 << 20
+	backend.mu.Unlock()
+	blocks := [][]byte{randomBytes(20 << 20)}
+	sendBlocks(t, uploadURL, blocks)
+
+	status, _ := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
+	if status != 200 {
+		t.Fatalf("finalize: status %d", status)
+	}
+	if got := waitSavesAt(t, base); !strings.Contains(got, "1 failed") {
+		t.Fatalf("wait-saves: %s", got)
+	}
+	if backend.saved {
+		t.Fatalf("a save storage refused was committed")
+	}
+	if _, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v1"}`); res["ok"] != false {
+		t.Fatalf("a save that failed was restored: %v", res)
+	}
+	if n := spooledFiles(t, dir); n != 0 {
+		t.Fatalf("%d blocks left on disk", n)
+	}
+}
+
+// A file cut short is refused at the finalize, as before, and never answered as saved.
+func TestSpooledSaveCutShort(t *testing.T) {
+	_, base, uploadURL := startSpooledSave(t, t.TempDir())
+	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
+	status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 30<<20))
+	if status != http.StatusPreconditionFailed {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	waitSavesAt(t, base)
+}
+
+// With no room to keep a copy, the save still goes to storage and its blocks leave the disk.
+func TestSpooledSaveNotKeptWhenFull(t *testing.T) {
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	keep := keepMax
+	keepMax = 0
+	t.Cleanup(func() { keepMax = keep })
+	blocks := [][]byte{randomBytes(20 << 20)}
+	sendBlocks(t, uploadURL, blocks)
+	twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
+	waitSavesAt(t, base)
+	if !bytes.Equal(backend.file(t), blocks[0]) {
+		t.Fatalf("stored file differs")
+	}
+	if n := spooledFiles(t, dir); n != 0 {
+		t.Fatalf("%d blocks left on disk", n)
+	}
+}

@@ -53,7 +53,14 @@ type Options struct {
 	GitHubURLFile string
 	// DropsFile is where Docker cache saves that were given up are noted. See drops.
 	DropsFile string
+	// SpoolDir is where saves wait on disk for storage. With none, every save is answered only
+	// when storage has it. Start sets it.
+	SpoolDir string
 }
+
+// WaitSavesPath is where the agent asks the server, at the end of the job, to wait for the saves
+// that are still going to storage.
+const WaitSavesPath = "/_warpbuild/wait-saves"
 
 // GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
 const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
@@ -67,7 +74,12 @@ type server struct {
 	saved    atomic.Int64
 	drops    *drops
 
-	downloads sync.Map      // download id -> signed storage URL
+	downloads sync.Map // download id -> signed storage URL
+	// Saves answered before they are in storage: see spool.go.
+	copies    sync.Map      // key + version -> *localCopy
+	kept      atomic.Int64  // bytes in copies
+	pending   atomic.Int64  // saves still going to storage
+	notSaved  atomic.Int64  // saves that failed after they were answered
 	slots     chan struct{} // see downloadSlots
 	budget    chan struct{} // see downloadBudget
 	buffers   chan struct{} // see uploadBuffers
@@ -183,6 +195,7 @@ func newHandler(opts Options) http.Handler {
 	mux := http.NewServeMux()
 	// The agent asks this to see that the server still answers.
 	mux.HandleFunc("GET /_warpbuild/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
+	// Test build only: how many saves are still going to storage.
 	if opts.ForwardOnly {
 		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
@@ -204,6 +217,7 @@ func newHandler(opts Options) http.Handler {
 		}
 	}
 	mux.HandleFunc("POST /_warpbuild/ready", s.ready)
+	mux.HandleFunc("POST "+WaitSavesPath, s.waitSaves)
 	mux.HandleFunc("POST "+twirpPrefix+"CreateCacheEntry", jsonOnly(s.createEntry))
 	mux.HandleFunc("POST "+twirpPrefix+"FinalizeCacheEntryUpload", jsonOnly(s.finalizeEntry))
 	mux.HandleFunc("PUT /devstoreaccount1/upload/{id}", s.upload)
@@ -219,6 +233,9 @@ const memoryLimit = 768 << 20
 
 func Start(ctx context.Context, opts Options) error {
 	debug.SetMemoryLimit(memoryLimit)
+	if opts.SpoolDir == "" && !opts.ForwardOnly {
+		opts.SpoolDir = spoolDirFor()
+	}
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

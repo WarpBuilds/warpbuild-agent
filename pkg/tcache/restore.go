@@ -57,6 +57,20 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if l, ok := s.copies.Load(entryKey(req.Key, req.Version)); ok {
+		// This VM saved this key in this job, so it is served from the copy on disk.
+		idBytes := make([]byte, 16)
+		rand.Read(idBytes)
+		id := hex.EncodeToString(idBytes)
+		s.downloads.Store(id, l)
+		log.Logger().Infof("transparent cache: hit for key %q from the copy on this VM", req.Key)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                  true,
+			"signed_download_url": "http://" + r.Host + "/download/" + id,
+			"matched_key":         req.Key,
+		})
+		return
+	}
 	lookup := proxy.GetCacheRequest{CacheKey: req.Key, CacheVersion: req.Version, RestoreKeys: req.RestoreKeys}
 	var res proxy.GetCacheResponse
 	err := s.callBackend(r.Context(), "/get", lookup, &res)
@@ -132,6 +146,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		// After a restart of the cache server its download addresses are gone. BuildKit asks for a
 		// new address on a 403, and on nothing else.
 		http.Error(w, "WarpBuild cache: this download address is no longer valid", http.StatusForbidden)
+		return
+	}
+	if l, ok := v.(*localCopy); ok {
+		if r.Header.Get("Range") == "" && r.Header.Get("x-ms-range") != "" {
+			r.Header.Set("Range", r.Header.Get("x-ms-range"))
+		}
+		http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(l, 0, l.size))
 		return
 	}
 	link := v.(*storageLink)
