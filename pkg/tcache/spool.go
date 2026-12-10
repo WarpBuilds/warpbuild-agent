@@ -84,12 +84,13 @@ func (e *entry) isSpooled() bool {
 
 // putOrSpool writes size bytes of body to disk and sends them to storage in the background, as
 // parts of each bytes numbered from first. When that is off, or the disk is short of space, it
-// sends them directly with putPart.
+// sends them directly with putPart. A Docker save is always sent directly: its layers and its
+// index must be in storage, or noted as given up, when they are answered. See drops.
 func (s *server) putOrSpool(ctx context.Context, e *entry, first int, each int64, body io.Reader, size int64) error {
 	if size < 0 {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
 	}
-	if s.opts.SpoolDir == "" || s.noSpool.Load() || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
+	if e.docker || s.opts.SpoolDir == "" || s.noSpool.Load() || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
 		return s.putPart(ctx, e, first, each, body, size)
 	}
 	f, err := os.CreateTemp(s.opts.SpoolDir, "block-*")

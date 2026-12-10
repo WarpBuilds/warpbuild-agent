@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -246,5 +247,48 @@ func TestSpooledSaveOtherBlockSize(t *testing.T) {
 	}
 	if got := backend.partSizes(); !bytes.Equal(backend.file(t), bytes.Join(blocks, nil)) || len(got) != 2 {
 		t.Fatalf("stored file differs, or its parts are not one per block: %v", got)
+	}
+}
+
+// A Docker save in one PUT, as BuildKit sends a small layer and the index, is never written to
+// disk and answered early: it is in storage when its finalize is answered. One that storage
+// refuses is answered as done and noted, and the index is then not saved.
+func TestSpooledSaveLeavesDockerAlone(t *testing.T) {
+	free := spoolFreeMin
+	spoolFreeMin = 0
+	t.Cleanup(func() { spoolFreeMin = free })
+	dir, drops := t.TempDir(), filepath.Join(t.TempDir(), "drops")
+	backend := newFakeBackend(t)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token", SpoolDir: dir, EarlySaves: true, DropsFile: drops}))
+	t.Cleanup(srv.Close)
+	save := func(key string) {
+		t.Helper()
+		status, res := twirpAs(t, buildKitAgent, srv.URL, "CreateCacheEntry", `{"key":"`+key+`","version":"v1"}`)
+		if status != 200 || res["ok"] != true {
+			t.Fatalf("create %s: status %d, %v", key, status, res)
+		}
+		put(t, res["signed_upload_url"].(string), randomBytes(1000))
+		if n := spooledFiles(t, dir); n != 0 {
+			t.Fatalf("%s was written to disk: %d files", key, n)
+		}
+		finalizeDocker(t, srv.URL, key, 1000)
+	}
+
+	save("layer-1")
+	if !backend.saved {
+		t.Fatalf("the layer was not in storage when its finalize was answered")
+	}
+
+	backend.mu.Lock()
+	backend.saved, backend.failPuts = false, 1<<20
+	backend.mu.Unlock()
+	save("layer-2")
+	backend.mu.Lock()
+	backend.failPuts = 0
+	backend.mu.Unlock()
+	save("index-1")
+	wantDrops(t, drops, dropRefused, dropEarlier)
+	if backend.saved {
+		t.Fatalf("the index was saved though a layer was given up")
 	}
 }
