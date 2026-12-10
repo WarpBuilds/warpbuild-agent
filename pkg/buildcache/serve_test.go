@@ -93,6 +93,7 @@ func (dirDisk) Mounted() (bool, error)        { return false, nil }
 func (d dirDisk) Mount(context.Context) error { return os.MkdirAll(d.dir, 0o755) }
 func (dirDisk) Usage() (float64, error)       { return 0, nil }
 func (dirDisk) Unmount(context.Context) error { return nil }
+func (dirDisk) Renew(context.Context) error   { return nil }
 
 func rcBlock(port string) string {
 	return blockBegin + "\ncommon --remote_cache=grpc://127.0.0.1:" + port + "\ncommon --experimental_remote_cache_eviction_retries=5\n" + blockEnd + "\n"

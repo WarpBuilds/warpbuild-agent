@@ -34,6 +34,9 @@ const (
 	cacheDiskPath = "/dev/disk/by-path/pci-0000:00:06.0"
 	cacheLabel    = "wb-cache"
 	mountinfoPath = "/proc/self/mountinfo"
+	// An earlier job had root in its VM, and its disk is mounted here: no links are followed, no device or setuid file
+	// works, and the superblock does not get to choose a kernel panic on an error.
+	mountOptions = "noatime,nodev,nosuid,noexec,nosymfollow,discard,noinit_itable,errors=remount-ro"
 
 	deviceWait    = 45 * time.Second
 	formatTimeout = 2 * time.Minute
@@ -47,6 +50,7 @@ const (
 	attachDrain  = 2 * time.Second
 	serveStop    = 5 * time.Second
 	afterTrim    = 5 * time.Second
+	trimGrace    = time.Second
 	finishBudget = 25 * time.Second
 )
 

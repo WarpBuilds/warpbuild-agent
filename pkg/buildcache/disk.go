@@ -21,6 +21,8 @@ type cacheDisk interface {
 	Mount(ctx context.Context) error
 	Usage() (float64, error)
 	Unmount(ctx context.Context) error
+	// Renew unmounts the disk and makes its file system again, empty.
+	Renew(ctx context.Context) error
 }
 
 type command func(ctx context.Context, name string, args ...string) (out []byte, err error)
@@ -113,6 +115,16 @@ func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, er
 	return foreign, strings.Join(found, " "), nil
 }
 
+// Only a disk that holds the cache or nothing is ever formatted.
+func (b *blockDisk) identify(ctx context.Context, dev string) (contents, error) {
+	kind, found, err := b.probe(ctx, dev)
+	if err == nil && kind == foreign {
+		err = fmt.Errorf("%s holds %s, not the cache", dev, found)
+	}
+
+	return kind, err
+}
+
 func (b *blockDisk) do(ctx context.Context, name string, args ...string) error {
 	if out, err := b.run(ctx, name, args...); err != nil {
 		return fmt.Errorf("%s: %w: %s", name, err, bytes.TrimSpace(out))
@@ -130,7 +142,7 @@ func (b *blockDisk) mount(ctx context.Context, dev string) error {
 		return err
 	}
 
-	return b.do(ctx, "mount", "-t", "ext4", "-o", "noatime,discard,noinit_itable", dev, b.dir)
+	return b.do(ctx, "mount", "-t", "ext4", "-o", mountOptions, dev, b.dir)
 }
 
 func (b *blockDisk) Mount(ctx context.Context) error {
@@ -147,14 +159,11 @@ func (b *blockDisk) Mount(ctx context.Context) error {
 	// A format cut short by the job ending would leave a half-made file system behind.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), formatTimeout)
 	defer cancel()
-	kind, found, err := b.probe(ctx, dev)
+	kind, err := b.identify(ctx, dev)
 	if err != nil {
 		return err
 	}
-	switch kind {
-	case foreign:
-		return fmt.Errorf("%s holds %s, not the cache", dev, found)
-	case blank:
+	if kind == blank {
 		if err := b.mkfs(ctx, dev); err != nil {
 			return err
 		}
@@ -169,6 +178,21 @@ func (b *blockDisk) Mount(ctx context.Context) error {
 	}
 
 	return b.mount(ctx, dev)
+}
+
+func (b *blockDisk) Renew(ctx context.Context) error {
+	if err := b.Unmount(ctx); err != nil {
+		return err
+	}
+	dev, err := b.await(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := b.identify(ctx, dev); err != nil {
+		return err
+	}
+
+	return b.mkfs(ctx, dev)
 }
 
 func (b *blockDisk) Usage() (float64, error) {

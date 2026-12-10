@@ -21,7 +21,7 @@ import (
 
 var (
 	errUnreadable = errors.New("unreadable")
-	errTooBig     = fmt.Errorf("more than %d directories", maxDirectories)
+	errTooBig     = fmt.Errorf("more than %d directories, or more than %d bytes of them", maxDirectories, maxTreeBytes)
 )
 
 type cas struct {
@@ -233,7 +233,7 @@ type node struct {
 // A directory that fails to read is yielded with its error, and the walk goes on without its subtree.
 func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.Seq2[node, error] {
 	return func(yield func(node, error) bool) {
-		queue, seen := []digest.Digest{root}, map[digest.Digest]bool{root: true}
+		queue, seen, read := []digest.Digest{root}, map[digest.Digest]bool{root: true}, int64(0)
 		for len(queue) > 0 {
 			if err := ctx.Err(); err != nil {
 				yield(node{}, err)
@@ -241,6 +241,10 @@ func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.
 			}
 			n := node{d: queue[0], dir: &repb.Directory{}}
 			queue = queue[1:]
+			if read += n.d.Size; read > maxTreeBytes {
+				yield(node{}, errTooBig)
+				return
+			}
 			if err := readProto(st, n.d, n.dir); err != nil {
 				if !yield(node{d: n.d}, err) {
 					return
@@ -270,6 +274,9 @@ func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.
 }
 
 func readProto(st *store.Store, d digest.Digest, msg proto.Message) error {
+	if d.Size > maxTreeBytes {
+		return fmt.Errorf("%s: %w", d, errTooBig)
+	}
 	b, err := st.Get(d)
 	if err != nil {
 		return fmt.Errorf("%s: %w", d, err)

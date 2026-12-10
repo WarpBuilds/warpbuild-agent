@@ -27,13 +27,14 @@ type fakeHost struct {
 	root string
 	disk *blockDisk
 
-	mu        sync.Mutex
-	calls     []string
-	blkid     string
-	blkidErr  error
-	claimErr  error
-	failMount int
-	failSync  bool
+	mu         sync.Mutex
+	calls      []string
+	blkid      string
+	blkidErr   error
+	claimErr   error
+	failMount  int
+	failSync   bool
+	failUmount bool
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -99,6 +100,11 @@ func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, 
 		if h.failSync {
 			return []byte("sync: error syncing '/mnt/warpbuild-cache': Input/output error"), exitCode(1)
 		}
+	case "umount":
+		if h.failUmount {
+			return []byte("umount: /mnt/warpbuild-cache: target is busy."), exitCode(32)
+		}
+		return nil, os.WriteFile(h.disk.mountinfo, []byte(rootMount), 0o644)
 	case "mount":
 		if h.failMount > 0 {
 			h.failMount--
@@ -128,7 +134,7 @@ func (h *fakeHost) mountIn(t *testing.T, wait time.Duration) error {
 const (
 	blkidVDC = "blkid -p -o export /dev/vdc"
 	mkfsVDC  = "mkfs.ext4 -q -F -L wb-cache -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/vdc"
-	mountVDC = "mount -t ext4 -o noatime,discard,noinit_itable /dev/vdc /mnt/warpbuild-cache"
+	mountVDC = "mount -t ext4 -o noatime,nodev,nosuid,noexec,nosymfollow,discard,noinit_itable,errors=remount-ro /dev/vdc /mnt/warpbuild-cache"
 )
 
 func TestTheCacheDiskIsAtPCISlot6(t *testing.T) {
@@ -279,6 +285,48 @@ func TestUnmountAfterSyncFails(t *testing.T) {
 	}
 	if got, want := h.ran(), []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache"}; !slices.Equal(got, want) {
 		t.Fatalf("ran %q, want %q", got, want)
+	}
+}
+
+func TestRenewMakesTheCacheAgain(t *testing.T) {
+	h := newFakeHost(t)
+	h.plug()
+	h.blkid, h.blkidErr = "LABEL=wb-cache\nTYPE=ext4\n", nil
+	h.setMounts(rootMount + "41 22 252:32 / " + h.disk.dir + " rw,noatime - ext4 /dev/vdc rw\n")
+	if err := h.disk.Renew(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache", blkidVDC, mkfsVDC}
+	if got := h.ran(); !slices.Equal(got, want) {
+		t.Fatalf("ran %q, want %q", got, want)
+	}
+}
+
+func TestRenewLeavesADiskItMayNotFormat(t *testing.T) {
+	for name, tc := range map[string]struct {
+		blkid      string
+		failSync   bool
+		failUmount bool
+		says       string
+		ran        []string
+	}{
+		"still mounted": {"LABEL=wb-cache\nTYPE=ext4\n", false, true, "target is busy", []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache"}},
+		"failing":       {"LABEL=wb-cache\nTYPE=ext4\n", true, false, "Input/output error", []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache"}},
+		"not the cache": {"TYPE=xfs\n", false, false, "not the cache", []string{"sync -f /mnt/warpbuild-cache", "umount /mnt/warpbuild-cache", blkidVDC}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			h.plug()
+			h.blkid, h.blkidErr, h.failSync, h.failUmount = tc.blkid, nil, tc.failSync, tc.failUmount
+			h.setMounts(rootMount + "41 22 252:32 / " + h.disk.dir + " rw,noatime - ext4 /dev/vdc rw\n")
+			err := h.disk.Renew(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("Renew = %v", err)
+			}
+			if got := h.ran(); !slices.Equal(got, tc.ran) {
+				t.Fatalf("ran %q, want %q", got, tc.ran)
+			}
+		})
 	}
 }
 

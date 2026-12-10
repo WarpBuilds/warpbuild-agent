@@ -23,6 +23,7 @@ var (
 	ErrTooLarge       = errors.New("blob is too large")
 	// The disk's reads can fail while its saved layers are still being fetched, and ext4 may then go read-only.
 	ErrDiskFailed = errors.New("the cache disk failed")
+	ErrNotAFolder = errors.New("is not a folder")
 )
 
 const (
@@ -30,8 +31,11 @@ const (
 	casDir = "cas"
 
 	MaxBlobSize = 5 << 30
+	// An action result travels in one gRPC message.
+	MaxActionSize = 16 << 20
 
-	tmpDir = "tmp"
+	tmpDir   = "tmp"
+	prefixes = 256
 
 	TrimDays           = 30
 	TrimDaysNearlyFull = 7
@@ -42,24 +46,66 @@ const (
 
 type Store struct {
 	root     string
-	stat     func(string) (fs.FileInfo, error)
+	lstat    func(string) (fs.FileInfo, error)
 	readFile func(string) ([]byte, error)
 	failed   func(error)
 
 	lost atomic.Bool
 }
 
+// An earlier job of the repository had root in its VM, so the disk can hold anything under the store's names: a link,
+// a pipe, a device. Nothing is opened, read or removed through a name before lstat calls it a folder or a file.
 func Open(root string, failed func(error)) (*Store, error) {
+	return openWith(root, failed, os.Lstat)
+}
+
+func openWith(root string, failed func(error), lstat func(string) (fs.FileInfo, error)) (*Store, error) {
+	if err := prepare(root, lstat); err != nil {
+		return nil, failure(err)
+	}
+
+	return &Store{root: root, lstat: lstat, readFile: os.ReadFile, failed: failed}, nil
+}
+
+func prepare(root string, lstat func(string) (fs.FileInfo, error)) error {
+	if err := folder(lstat, root, true); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(filepath.Join(root, tmpDir)); err != nil {
-		return nil, err
+		return err
 	}
 	for _, dir := range []string{acDir, casDir, tmpDir} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
-			return nil, err
+		if err := folder(lstat, filepath.Join(root, dir), true); err != nil {
+			return err
+		}
+	}
+	for _, kind := range []string{acDir, casDir} {
+		for i := range prefixes {
+			if err := folder(lstat, filepath.Join(root, kind, prefix(i)), false); err != nil {
+				return err
+			}
 		}
 	}
 
-	return &Store{root: root, stat: os.Stat, readFile: os.ReadFile, failed: failed}, nil
+	return nil
+}
+
+func prefix(i int) string { return fmt.Sprintf("%02x", i) }
+
+func folder(lstat func(string) (fs.FileInfo, error), path string, create bool) error {
+	info, err := lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && create:
+		return os.MkdirAll(path, 0o755)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("%s %w", path, ErrNotAFolder)
+	}
+
+	return nil
 }
 
 func diskFailed(err error) bool { return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) }
@@ -98,12 +144,9 @@ func (s *Store) touch(path string, info fs.FileInfo) {
 
 func (s *Store) touchEntry(kind string, d digest.Digest) {
 	p := s.path(kind, d)
-	info, err := s.stat(p)
-	if err != nil {
-		_ = s.Fail(err)
-		return
+	if info, err := s.entry(p); err == nil {
+		s.touch(p, info)
 	}
-	s.touch(p, info)
 }
 
 func (s *Store) Touch(ds ...digest.Digest) {
@@ -116,17 +159,33 @@ func (s *Store) Touch(ds ...digest.Digest) {
 
 func (s *Store) TouchAction(d digest.Digest) { s.touchEntry(acDir, d) }
 
+// It is only a cache: whatever else an earlier job left under an entry's name is removed.
+func (s *Store) entry(path string) (fs.FileInfo, error) {
+	info, err := s.lstat(path)
+	if err = s.Fail(err); errors.Is(err, ErrDiskFailed) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	if !info.Mode().IsRegular() {
+		s.discard(path)
+		return nil, ErrNotFound
+	}
+
+	return info, nil
+}
+
+func (s *Store) discard(path string) { _ = s.Fail(os.RemoveAll(path)) }
+
 func (s *Store) find(d digest.Digest) (string, fs.FileInfo, error) {
 	p := s.path(casDir, d)
-	info, err := s.stat(p)
-	if err = s.Fail(err); errors.Is(err, ErrDiskFailed) {
-		return p, nil, err
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() != d.Size {
+	info, err := s.entry(p)
+	if err == nil && info.Size() != d.Size {
 		return p, nil, ErrNotFound
 	}
 
-	return p, info, nil
+	return p, info, err
 }
 
 func (s *Store) Missing(ds []digest.Digest, touch bool) ([]digest.Digest, error) {
@@ -211,12 +270,16 @@ func (s *Store) Open(d digest.Digest) (ReadAtCloser, error) {
 	return f, nil
 }
 
-func (s *Store) Remove(d digest.Digest) { _ = s.Fail(os.Remove(s.path(casDir, d))) }
+func (s *Store) Remove(d digest.Digest) { s.discard(s.path(casDir, d)) }
 
 func (s *Store) place(tmp, kind string, d digest.Digest) error {
 	dst := s.path(kind, d)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return s.Fail(err)
+	}
+	// A rename replaces a file, a link or a pipe under the name, but not a folder.
+	if info, err := s.lstat(dst); err == nil && info.IsDir() {
+		s.discard(dst)
 	}
 
 	return s.Fail(os.Rename(tmp, dst))
@@ -319,7 +382,16 @@ func (w *Writer) Abort() {
 }
 
 func (s *Store) GetAction(d digest.Digest) ([]byte, error) {
-	b, err := s.readFile(s.path(acDir, d))
+	p := s.path(acDir, d)
+	info, err := s.entry(p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > MaxActionSize {
+		s.discard(p)
+		return nil, ErrNotFound
+	}
+	b, err := s.readFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -327,4 +399,10 @@ func (s *Store) GetAction(d digest.Digest) ([]byte, error) {
 	return b, s.Fail(err)
 }
 
-func (s *Store) PutAction(d digest.Digest, b []byte) error { return s.writeFile(acDir, d, b) }
+func (s *Store) PutAction(d digest.Digest, b []byte) error {
+	if len(b) > MaxActionSize {
+		return ErrTooLarge
+	}
+
+	return s.writeFile(acDir, d, b)
+}

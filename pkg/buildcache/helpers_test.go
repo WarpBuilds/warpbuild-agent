@@ -65,11 +65,13 @@ type fakeDisk struct {
 	err        error
 	full       float64
 	unmountErr error
+	renewErr   error
 
 	mu              sync.Mutex
 	mounted         bool
 	mounts          int
 	unmounts        int
+	renews          int
 	unmountCtxErr   error
 	unmountDeadline time.Time
 }
@@ -122,6 +124,20 @@ func (d *fakeDisk) Unmount(ctx context.Context) error {
 	d.mounted = false
 
 	return nil
+}
+
+func (d *fakeDisk) Renew(ctx context.Context) error {
+	if err := d.Unmount(ctx); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.renews++
+	if d.renewErr != nil {
+		return d.renewErr
+	}
+
+	return os.RemoveAll(d.dir)
 }
 
 func (d *fakeDisk) count() (mounts, unmounts int) {

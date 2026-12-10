@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/digest"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
 )
 
@@ -319,5 +321,94 @@ func TestADiskFailureIsRecorded(t *testing.T) {
 	gt.restart(t)
 	if _, err := gt.gate.Store(t.Context()); err == nil || err.Error() != want {
 		t.Fatalf("after a restart, Store = %v", err)
+	}
+}
+
+// An earlier job, root in its VM, saved a disk whose store folder is a link to a folder of the next VM.
+func plantedDisk(t *testing.T, disk *fakeDisk) (outside string) {
+	t.Helper()
+	disk.dir = filepath.Join(t.TempDir(), "mnt")
+	outside = filepath.Join(t.TempDir(), "tmp", "in-use")
+	for _, dir := range []string{disk.dir, filepath.Dir(outside)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(outside, []byte("the job's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(filepath.Dir(outside)), filepath.Join(disk.dir, storeDir)); err != nil {
+		t.Fatal(err)
+	}
+
+	return outside
+}
+
+func TestAttachMakesADiskAgainWhenTheStoreCannotOpen(t *testing.T) {
+	disk := &fakeDisk{}
+	outside := plantedDisk(t, disk)
+	gt := newGateTest(t, disk)
+
+	st, err := gt.gate.Store(t.Context())
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists(t, outside) {
+		t.Fatal("the attach removed a file that is not on the cache disk")
+	}
+	if info, err := os.Lstat(filepath.Join(disk.dir, storeDir)); err != nil || !info.IsDir() {
+		t.Fatalf("the store folder after the attach: %v, %v", info, err)
+	}
+	if mounts, _ := disk.count(); mounts != 2 || disk.renews != 1 {
+		t.Fatalf("%d mounts and %d renews, want the disk made again once", mounts, disk.renews)
+	}
+	data := []byte("a blob")
+	if stored, err := st.Put(digest.Of(data), data); err != nil || !stored {
+		t.Fatalf("Put on the disk made again = %v, %v", stored, err)
+	}
+	if s, err := readStats(gt.statsPath); err != nil || !s.Attached || s.AttachError != "" {
+		t.Fatalf("stats = %+v, %v", s, err)
+	}
+	if !strings.Contains(gt.logs.String(), "is not a folder; making the cache disk again, empty") {
+		t.Fatalf("logs:\n%s", gt.logs)
+	}
+}
+
+func TestAnAttachThatCannotMakeTheDiskAgainFails(t *testing.T) {
+	disk := &fakeDisk{renewErr: errors.New("mkfs.ext4: exit status 1")}
+	outside := plantedDisk(t, disk)
+	gt := newGateTest(t, disk)
+
+	_, err := gt.gate.Store(t.Context())
+
+	want := "the cache disk is not attached: mkfs.ext4: exit status 1"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Store = %v, want %q", err, want)
+	}
+	if !exists(t, outside) {
+		t.Fatal("the attach removed a file that is not on the cache disk")
+	}
+	if s, err := readStats(gt.statsPath); err != nil || s.Attached || s.AttachError != want {
+		t.Fatalf("stats = %+v, %v", s, err)
+	}
+}
+
+func TestAnAttachLeavesADiskThatFailsAsItIs(t *testing.T) {
+	disk := &fakeDisk{}
+	gt := newGateTest(t, disk)
+	late := fmt.Errorf("%w: %w", store.ErrDiskFailed, &fs.PathError{Op: "lstat", Path: "/mnt/warpbuild-cache/bazel", Err: syscall.EIO})
+	gt.gate.open = func(string, func(error)) (*store.Store, error) { return nil, late }
+
+	_, err := gt.gate.Store(t.Context())
+
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Store = %v", err)
+	}
+	if mounts, _ := disk.count(); mounts != 1 || disk.renews != 0 {
+		t.Fatalf("%d mounts and %d renews: a disk whose layers were late was formatted", mounts, disk.renews)
+	}
+	if s, err := readStats(gt.statsPath); err != nil || s.Attached || !strings.Contains(s.AttachError, "input/output error") {
+		t.Fatalf("stats = %+v, %v", s, err)
 	}
 }

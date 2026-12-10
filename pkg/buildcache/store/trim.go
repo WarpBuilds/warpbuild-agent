@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -12,10 +11,7 @@ import (
 	"time"
 )
 
-const (
-	readBatch = 256
-	prefixes  = 256
-)
+const readBatch = 256
 
 // A random start lets trims cut short by ctx cover the cache over many jobs.
 func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, err error) {
@@ -23,14 +19,19 @@ func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, er
 }
 
 func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat func(string) (fs.FileInfo, error)) (int64, error) {
+	// As in Open, a name is opened only once lstat calls it a folder.
+	for _, dir := range []string{root, filepath.Join(root, acDir), filepath.Join(root, casDir)} {
+		if err := folder(os.Lstat, dir, false); err != nil {
+			return 0, failure(err)
+		}
+	}
 	if err := os.RemoveAll(filepath.Join(root, tmpDir)); err != nil {
 		return 0, failure(err)
 	}
 	var deleted int64
 	for i := range prefixes {
-		prefix := fmt.Sprintf("%02x", (start+i)%prefixes)
 		for _, kind := range []string{acDir, casDir} {
-			n, err := trimDir(ctx, filepath.Join(root, kind, prefix), cutoff, lstat)
+			n, err := trimDir(ctx, filepath.Join(root, kind, prefix((start+i)%prefixes)), cutoff, lstat)
 			deleted += n
 			if err != nil {
 				return deleted, err
@@ -42,6 +43,9 @@ func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat f
 }
 
 func trimDir(ctx context.Context, dir string, cutoff time.Time, lstat func(string) (fs.FileInfo, error)) (int64, error) {
+	if err := folder(os.Lstat, dir, false); err != nil {
+		return 0, failure(err)
+	}
 	f, err := os.Open(dir)
 	if err != nil {
 		if diskFailed(err) {
@@ -50,6 +54,7 @@ func trimDir(ctx context.Context, dir string, cutoff time.Time, lstat func(strin
 		return 0, ctx.Err()
 	}
 	defer f.Close()
+	now := time.Now()
 	var deleted int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -71,10 +76,24 @@ func trimDir(ctx context.Context, dir string, cutoff time.Time, lstat func(strin
 			if diskFailed(err) {
 				return deleted, failure(err)
 			}
-			if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+			if err != nil {
 				continue
 			}
-			if err := os.Remove(p); diskFailed(err) {
+			switch {
+			case !info.Mode().IsRegular():
+				err = os.RemoveAll(p)
+			case info.ModTime().After(now):
+				// An entry dated after now would never be trimmed.
+				if err := os.Chtimes(p, now, now); diskFailed(err) {
+					return deleted, failure(err)
+				}
+				continue
+			case info.ModTime().Before(cutoff):
+				err = os.Remove(p)
+			default:
+				continue
+			}
+			if diskFailed(err) {
 				return deleted, failure(err)
 			} else if err == nil {
 				deleted++

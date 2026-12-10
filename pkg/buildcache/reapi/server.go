@@ -20,7 +20,7 @@ import (
 
 const (
 	maxBatchTotalSize = 4 << 20
-	maxMessage        = 16 << 20
+	maxMessage        = store.MaxActionSize
 	// A batch read answers in one message, which also carries a digest and a status per blob.
 	maxBatchRead         = maxMessage - 1<<20
 	batchReadParallelism = 16
@@ -28,6 +28,8 @@ const (
 	maxTreePage          = 1000
 	maxTreePageBytes     = 1 << 20
 	maxDirectories       = 1 << 16
+	// The directories of one output are read into memory, and an earlier job chose how big the disk says they are.
+	maxTreeBytes = 64 << 20
 	// The zstd format recommends windows of at most 8 MiB; Bazel's are 2 MiB.
 	maxZstdWindow    = 8 << 20
 	keepaliveMinTime = 10 * time.Second

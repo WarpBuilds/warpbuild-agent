@@ -357,8 +357,8 @@ func TestFinishAfterTheDiskFailed(t *testing.T) {
 	if !errors.Is(err, syscall.EIO) {
 		t.Fatalf("finish = %v; want the unmount's error", err)
 	}
-	if _, unmounts := ft.disk.count(); unmounts != 1 {
-		t.Fatalf("%d unmounts", unmounts)
+	if _, unmounts := ft.disk.count(); unmounts != 1 || ft.disk.renews != 0 {
+		t.Fatalf("%d unmounts and %d renews; a disk that failed is not formatted, since its layers may only have been late", unmounts, ft.disk.renews)
 	}
 	want := failed
 	want.Writer = true
@@ -383,6 +383,29 @@ func TestFinishWhenTheTrimFindsTheDiskFailed(t *testing.T) {
 	if _, unmounts := ft.disk.count(); unmounts != 1 {
 		t.Fatalf("%d unmounts", unmounts)
 	}
+}
+
+func TestFinishUnmountsWhenTheTrimHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFinishTest(t, true, used)
+		release := make(chan struct{})
+		defer close(release)
+		// As removing a folder of a million planted files does, whatever the context says.
+		ft.trim = func(context.Context, string, time.Time) (int64, error) {
+			<-release
+			return 0, nil
+		}
+		started := time.Now()
+		if err := ft.finish(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if took, want := time.Since(started), finishBudget-afterTrim+trimGrace; took != want {
+			t.Fatalf("finish took %s with a trim that hangs, want %s", took, want)
+		}
+		if _, unmounts := ft.disk.count(); unmounts != 1 {
+			t.Fatalf("%d unmounts", unmounts)
+		}
+	})
 }
 
 func TestFinishToldToStop(t *testing.T) {
@@ -430,7 +453,7 @@ func TestFinishLeavesTheUnmountItsTime(t *testing.T) {
 		ft.trim = func(ctx context.Context, _ string, _ time.Time) (int64, error) {
 			<-ctx.Done()
 			trimEnded = time.Since(started)
-			time.Sleep(2 * afterTrim)
+			time.Sleep(trimGrace / 2)
 
 			return 0, ctx.Err()
 		}

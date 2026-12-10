@@ -17,6 +17,7 @@ type gate struct {
 	stats  *counters
 	root   string
 	report func(Stats) error
+	open   func(root string, failed func(error)) (*store.Store, error)
 	log    log.ILogger
 
 	once sync.Once
@@ -26,7 +27,7 @@ type gate struct {
 }
 
 func newGate(ctx context.Context, disk cacheDisk, stats *counters, root string, report func(Stats) error, logger log.ILogger) *gate {
-	return &gate{ctx: ctx, disk: disk, stats: stats, root: root, report: report, log: logger, done: make(chan struct{})}
+	return &gate{ctx: ctx, disk: disk, stats: stats, root: root, report: report, open: store.Open, log: logger, done: make(chan struct{})}
 }
 
 func (g *gate) Store(ctx context.Context) (*store.Store, error) {
@@ -65,7 +66,7 @@ func (g *gate) attach() {
 	}
 	var st *store.Store
 	if err == nil {
-		st, err = store.Open(g.root, g.lost)
+		st, err = g.openStore()
 	}
 	switch {
 	case err != nil:
@@ -89,6 +90,27 @@ func (g *gate) attach() {
 	if err := g.report(g.stats.snapshot()); err != nil {
 		g.log.Warnf("report the stats: %v", err)
 	}
+}
+
+// It is only a cache: a disk whose content keeps the store from opening, such as folders an earlier job replaced with
+// links, is made again, empty. A disk that fails is left as it is: its saved layers may only be late.
+func (g *gate) openStore() (*store.Store, error) {
+	st, err := g.open(g.root, g.lost)
+	if err == nil || errors.Is(err, store.ErrDiskFailed) {
+		return st, err
+	}
+	g.log.Warnf("%v; making the cache disk again, empty", err)
+	// As in Mount, a format cut short by the job ending would leave a half-made file system behind.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(g.ctx), formatTimeout)
+	defer cancel()
+	if err := g.disk.Renew(ctx); err != nil {
+		return nil, err
+	}
+	if err := g.disk.Mount(ctx); err != nil {
+		return nil, err
+	}
+
+	return g.open(g.root, g.lost)
 }
 
 func (g *gate) lost(err error) {

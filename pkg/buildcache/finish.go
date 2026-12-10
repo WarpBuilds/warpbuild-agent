@@ -18,6 +18,8 @@ import (
 
 type trimFunc func(ctx context.Context, root string, cutoff time.Time) (deleted int64, err error)
 
+var errTrimStuck = errors.New("the trim did not stop at its deadline")
+
 type finisher struct {
 	opts   Options
 	disk   cacheDisk
@@ -90,7 +92,7 @@ func (f finisher) finish(stop context.Context, servePID int, serveResult string)
 }
 
 func (f finisher) trimmable(s Stats, root string) bool {
-	if info, err := os.Stat(root); err != nil || !info.IsDir() || !s.Writer {
+	if info, err := os.Lstat(root); err != nil || !info.IsDir() || !s.Writer {
 		return false
 	}
 	if s.AttachError != "" {
@@ -118,9 +120,35 @@ func (f finisher) send(s Stats) bool {
 	return true
 }
 
+type trimmed struct {
+	n   int64
+	err error
+}
+
+// The trim looks at its deadline between entries. One step that hangs, such as removing a folder of a million files an
+// earlier job planted, must not keep the unmount from running: a VM that is killed saves no disk.
+func (f finisher) trimWithin(ctx context.Context, root string, cutoff time.Time) (int64, error) {
+	done := make(chan trimmed, 1)
+	go func() {
+		n, err := f.trim(ctx, root, cutoff)
+		done <- trimmed{n, err}
+	}()
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-ctx.Done():
+	}
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-time.After(trimGrace):
+		return 0, errTrimStuck
+	}
+}
+
 func (f finisher) trimUnused(ctx context.Context, root string, days int64) (int64, error) {
 	started := time.Now()
-	n, err := f.trim(ctx, root, started.Add(-time.Duration(days)*24*time.Hour))
+	n, err := f.trimWithin(ctx, root, started.Add(-time.Duration(days)*24*time.Hour))
 	took := time.Since(started).Round(time.Millisecond)
 	switch {
 	case errors.Is(err, store.ErrDiskFailed):

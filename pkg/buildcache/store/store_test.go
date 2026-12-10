@@ -389,7 +389,7 @@ func TestDiskFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.stat = func(p string) (fs.FileInfo, error) { return nil, ioError("stat", p, syscall.EACCES) }
+	s.lstat = func(p string) (fs.FileInfo, error) { return nil, ioError("stat", p, syscall.EACCES) }
 	if missing, err := s.Missing([]digest.Digest{d}, false); err != nil || len(missing) != 1 || s.Failed() {
 		t.Fatalf("a stat that fails another way = %v, %v, failed %v", missing, err, s.Failed())
 	}
@@ -397,7 +397,7 @@ func TestDiskFailure(t *testing.T) {
 		t.Fatalf("a full disk counts as failed: %v", err)
 	}
 
-	s.stat = func(p string) (fs.FileInfo, error) { return nil, ioError("stat", p, syscall.EIO) }
+	s.lstat = func(p string) (fs.FileInfo, error) { return nil, ioError("stat", p, syscall.EIO) }
 	_, err = s.Missing([]digest.Digest{d}, false)
 	if !errors.Is(err, ErrDiskFailed) || !errors.Is(err, syscall.EIO) || !s.Failed() {
 		t.Fatalf("Missing on a failing disk = %v, failed %v", err, s.Failed())
@@ -405,7 +405,7 @@ func TestDiskFailure(t *testing.T) {
 	if _, err := s.Has(d); !errors.Is(err, ErrDiskFailed) {
 		t.Fatalf("Has = %v", err)
 	}
-	s.stat = os.Stat
+	s.lstat = os.Lstat
 	s.readFile = func(p string) ([]byte, error) { return nil, ioError("read", p, syscall.EROFS) }
 	if _, err := s.Get(d); !errors.Is(err, ErrDiskFailed) {
 		t.Fatalf("Get = %v", err)
