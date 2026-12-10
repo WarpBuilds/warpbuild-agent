@@ -25,3 +25,18 @@ func mountExt4(dev, dir string) (refused bool, err error) {
 
 	return refused, &os.PathError{Op: "mount", Path: dev, Err: err}
 }
+
+// usedShare is df's Use%: of the space a job can write to. It is read here and not through a library that every
+// system's agent would then carry.
+func usedShare(dir string) (float64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, &os.PathError{Op: "statfs", Path: dir, Err: err}
+	}
+	used := st.Blocks - st.Bfree
+	if used+st.Bavail == 0 {
+		return 0, nil
+	}
+
+	return float64(used) / float64(used+st.Bavail), nil
+}

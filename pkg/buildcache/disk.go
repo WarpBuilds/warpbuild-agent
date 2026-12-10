@@ -14,15 +14,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/shirou/gopsutil/v4/disk"
 )
 
 var errMultiMount = errors.New("the file system has multi-mount protection on")
 
 const (
 	superblockOffset = 1024
+	magicOffset      = 0x38
 	incompatOffset   = 0x60
+	labelOffset      = 0x78
+	labelSize        = 16
+	ext4Magic        = 0xEF53
 	incompatMMP      = 0x100
 )
 
@@ -111,7 +113,16 @@ func (b *blockDisk) command(ctx context.Context, name string, args ...string) ([
 	return b.run(ctx, name, args...)
 }
 
+// blkid finds no signature on a disk it could not read, and a disk with no signature is formatted. So the superblock is
+// read here first: a read that fails ends the attach, and what carries the cache's label is the kernel's to judge.
 func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, error) {
+	sb, err := readSuperblock(dev)
+	if err != nil {
+		return foreign, "", err
+	}
+	if sb.cache {
+		return ours, "", nil
+	}
 	out, err := b.command(ctx, "blkid", "-p", "-o", "export", dev)
 	var exit interface{ ExitCode() int }
 	if errors.As(err, &exit) && exit.ExitCode() == 2 { // blkid found no signature
@@ -120,16 +131,11 @@ func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, er
 	if err != nil {
 		return foreign, "", fmt.Errorf("blkid %s: %w: %s", dev, err, bytes.TrimSpace(out))
 	}
-	tags := map[string]string{}
 	var found []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k != "DEVNAME" {
-			tags[k] = v
 			found = append(found, k+"="+v)
 		}
-	}
-	if tags["TYPE"] == "ext4" && tags["LABEL"] == cacheLabel {
-		return ours, "", nil
 	}
 
 	return foreign, strings.Join(found, " "), nil
@@ -157,23 +163,33 @@ func (b *blockDisk) mkfs(ctx context.Context, dev string) error {
 	return b.do(ctx, "mkfs.ext4", "-q", "-F", "-L", cacheLabel, "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", dev)
 }
 
-// The kernel waits for minutes before it mounts a file system whose superblock has multi-mount protection on, for as
-// long as that superblock says. The cache's own never has it.
-func multiMount(dev string) (bool, error) {
+type superblock struct {
+	cache bool
+	// The kernel waits for minutes before it mounts a file system with multi-mount protection on, for as long as its
+	// superblock says. The cache's own never has it.
+	multiMount bool
+}
+
+func readSuperblock(dev string) (superblock, error) {
 	f, err := os.Open(dev)
 	if err != nil {
-		return false, err
+		return superblock{}, err
 	}
 	defer f.Close()
-	var incompat [4]byte
-	if _, err := f.ReadAt(incompat[:], superblockOffset+incompatOffset); err != nil {
+	var raw [labelOffset + labelSize]byte
+	if _, err := f.ReadAt(raw[:], superblockOffset); err != nil {
 		if errors.Is(err, io.EOF) {
-			return false, nil
+			return superblock{}, nil
 		}
-		return false, err
+		return superblock{}, err
 	}
+	ext4 := binary.LittleEndian.Uint16(raw[magicOffset:]) == ext4Magic
+	label := string(bytes.TrimRight(raw[labelOffset:], "\x00"))
 
-	return binary.LittleEndian.Uint32(incompat[:])&incompatMMP != 0, nil
+	return superblock{
+		cache:      ext4 && label == cacheLabel,
+		multiMount: ext4 && binary.LittleEndian.Uint32(raw[incompatOffset:])&incompatMMP != 0,
+	}, nil
 }
 
 type mounted struct {
@@ -187,10 +203,10 @@ func (b *blockDisk) mount(dev string) (refused bool, err error) {
 	if err := os.MkdirAll(b.dir, 0o755); err != nil {
 		return false, err
 	}
-	switch protected, err := multiMount(dev); {
+	switch sb, err := readSuperblock(dev); {
 	case err != nil:
 		return false, err
-	case protected:
+	case sb.multiMount:
 		return true, errMultiMount
 	}
 	done := make(chan mounted, 1)
@@ -258,12 +274,7 @@ func (b *blockDisk) Renew(ctx context.Context) error {
 }
 
 func (b *blockDisk) Usage() (float64, error) {
-	u, err := disk.Usage(b.dir)
-	if err != nil {
-		return 0, err
-	}
-
-	return u.UsedPercent / 100, nil
+	return usedShare(b.dir)
 }
 
 func (b *blockDisk) Unmount(ctx context.Context) error {
