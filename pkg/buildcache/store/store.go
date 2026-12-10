@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ var (
 	ErrTooLarge       = errors.New("blob is too large")
 	// The disk's reads can fail while its saved layers are still being fetched, and ext4 may then go read-only.
 	ErrDiskFailed = errors.New("the cache disk failed")
-	ErrNotAFolder = errors.New("is not a folder")
+	ErrContent    = errors.New("the cache disk does not hold what the store left on it")
 )
 
 const (
@@ -36,6 +37,11 @@ const (
 
 	tmpDir   = "tmp"
 	prefixes = 256
+	// A prefix folder of a full disk holds a megabyte or two of names. ext4 walks a folder to the size its inode
+	// states, so one an earlier job made huge keeps every lookup under it in the kernel for a minute.
+	maxFolderSize = 64 << 20
+	// A stopped server leaves one file in tmp for each upload it had open.
+	maxLeftovers = 4096
 
 	TrimDays           = 30
 	TrimDaysNearlyFull = 7
@@ -54,7 +60,8 @@ type Store struct {
 }
 
 // An earlier job of the repository had root in its VM, so the disk can hold anything under the store's names: a link,
-// a pipe, a device. Nothing is opened, read or removed through a name before lstat calls it a folder or a file.
+// a pipe, a device. Nothing is opened, read or removed through a name before lstat calls it a folder or a file, and
+// nothing is done here whose time that job could choose: a caller of Open makes such a disk again instead.
 func Open(root string, failed func(error)) (*Store, error) {
 	return openWith(root, failed, os.Lstat)
 }
@@ -68,16 +75,13 @@ func openWith(root string, failed func(error), lstat func(string) (fs.FileInfo, 
 }
 
 func prepare(root string, lstat func(string) (fs.FileInfo, error)) error {
-	if err := folder(lstat, root, true); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(filepath.Join(root, tmpDir)); err != nil {
-		return err
-	}
-	for _, dir := range []string{acDir, casDir, tmpDir} {
+	for _, dir := range []string{"", acDir, casDir, tmpDir} {
 		if err := folder(lstat, filepath.Join(root, dir), true); err != nil {
 			return err
 		}
+	}
+	if err := sweep(filepath.Join(root, tmpDir), lstat); err != nil {
+		return err
 	}
 	for _, kind := range []string{acDir, casDir} {
 		for i := range prefixes {
@@ -102,10 +106,50 @@ func folder(lstat func(string) (fs.FileInfo, error), path string, create bool) e
 	case err != nil:
 		return err
 	case !info.IsDir():
-		return fmt.Errorf("%s %w", path, ErrNotAFolder)
+		return fmt.Errorf("%w: %s is not a folder", ErrContent, path)
+	case info.Size() > maxFolderSize:
+		return fmt.Errorf("%w: %s is a folder of %d bytes", ErrContent, path, info.Size())
 	}
 
 	return nil
+}
+
+// sweep removes what a stopped server left of its uploads. A folder in tmp is one that was moved out of an entry's
+// way, or one an earlier job planted: removing it could take as long as that job cared to make it.
+func sweep(tmp string, lstat func(string) (fs.FileInfo, error)) error {
+	f, err := os.Open(tmp)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(maxLeftovers + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if len(names) > maxLeftovers {
+		return fmt.Errorf("%w: %s holds more than %d leftovers", ErrContent, tmp, maxLeftovers)
+	}
+	for _, name := range names {
+		p := filepath.Join(tmp, name)
+		info, err := lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%w: %s is a folder", ErrContent, p)
+		}
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// moveAside takes a folder out from under a name in one step. Open then finds it in tmp, and its caller makes the
+// disk again.
+func moveAside(dir, tmp string) error {
+	return os.Rename(dir, filepath.Join(tmp, "planted-"+rand.Text()))
 }
 
 func diskFailed(err error) bool { return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) }
@@ -169,14 +213,20 @@ func (s *Store) entry(path string) (fs.FileInfo, error) {
 		return nil, ErrNotFound
 	}
 	if !info.Mode().IsRegular() {
-		s.discard(path)
+		s.discard(path, info)
 		return nil, ErrNotFound
 	}
 
 	return info, nil
 }
 
-func (s *Store) discard(path string) { _ = s.Fail(os.RemoveAll(path)) }
+func (s *Store) discard(path string, info fs.FileInfo) {
+	if info.IsDir() {
+		_ = s.Fail(moveAside(path, filepath.Join(s.root, tmpDir)))
+		return
+	}
+	_ = s.Fail(os.Remove(path))
+}
 
 func (s *Store) find(d digest.Digest) (string, fs.FileInfo, error) {
 	p := s.path(casDir, d)
@@ -270,7 +320,7 @@ func (s *Store) Open(d digest.Digest) (ReadAtCloser, error) {
 	return f, nil
 }
 
-func (s *Store) Remove(d digest.Digest) { s.discard(s.path(casDir, d)) }
+func (s *Store) Remove(d digest.Digest) { _ = s.Fail(os.Remove(s.path(casDir, d))) }
 
 func (s *Store) place(tmp, kind string, d digest.Digest) error {
 	dst := s.path(kind, d)
@@ -279,7 +329,7 @@ func (s *Store) place(tmp, kind string, d digest.Digest) error {
 	}
 	// A rename replaces a file, a link or a pipe under the name, but not a folder.
 	if info, err := s.lstat(dst); err == nil && info.IsDir() {
-		s.discard(dst)
+		s.discard(dst, info)
 	}
 
 	return s.Fail(os.Rename(tmp, dst))
@@ -388,7 +438,7 @@ func (s *Store) GetAction(d digest.Digest) ([]byte, error) {
 		return nil, err
 	}
 	if info.Size() > MaxActionSize {
-		s.discard(p)
+		s.discard(p, info)
 		return nil, ErrNotFound
 	}
 	b, err := s.readFile(p)

@@ -257,8 +257,8 @@ func TestTrim(t *testing.T) {
 			t.Fatalf("%s was trimmed: %v", p, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(root, "tmp")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("unfinished uploads survived the trim")
+	if left, err := os.ReadDir(filepath.Join(root, "tmp")); err != nil || len(left) != 0 {
+		t.Fatalf("unfinished uploads survived the trim: %d, %v", len(left), err)
 	}
 }
 

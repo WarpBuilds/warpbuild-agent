@@ -28,8 +28,11 @@ const (
 	maxTreePage          = 1000
 	maxTreePageBytes     = 1 << 20
 	maxDirectories       = 1 << 16
-	// The directories of one output are read into memory, and an earlier job chose how big the disk says they are.
-	maxTreeBytes = 64 << 20
+	// The directories an action result names are read into memory to check it, and an earlier job chose how big the
+	// disk says they are. This is for all of one result's outputs together, or for one GetTree.
+	maxTreeBytes = 16 << 20
+	// How many blobs are looked up between two looks at the call's context.
+	presentBatch = 1024
 	// The zstd format recommends windows of at most 8 MiB; Bazel's are 2 MiB.
 	maxZstdWindow    = 8 << 20
 	keepaliveMinTime = 10 * time.Second

@@ -116,7 +116,7 @@ func gone(t *testing.T, path string) {
 }
 
 func TestOpenRefusesAFolderAnEarlierJobReplaced(t *testing.T) {
-	for _, name := range []string{".", "ac", "cas", "cas/00", "ac/ff"} {
+	for _, name := range []string{".", "ac", "cas", "tmp", "cas/00", "ac/ff"} {
 		for _, what := range []string{"link", "pipe", "file"} {
 			t.Run(what+" as "+name, func(t *testing.T) {
 				root := filepath.Join(t.TempDir(), "bazel")
@@ -135,7 +135,7 @@ func TestOpenRefusesAFolderAnEarlierJobReplaced(t *testing.T) {
 					return err
 				})
 
-				if !errors.Is(err, ErrNotAFolder) {
+				if !errors.Is(err, ErrContent) {
 					t.Fatalf("Open = %v", err)
 				}
 				unchanged()
@@ -151,31 +151,122 @@ func TestOpenTellsAFailingDiskFromWrongContent(t *testing.T) {
 		t.Fatalf("Open on a disk whose read failed = %v", err)
 	}
 	plant(t, "file", root, "")
-	if _, err := Open(root, nil); !errors.Is(err, ErrNotAFolder) || errors.Is(err, ErrDiskFailed) {
+	if _, err := Open(root, nil); !errors.Is(err, ErrContent) || errors.Is(err, ErrDiskFailed) {
 		t.Fatalf("Open on wrong content = %v", err)
 	}
 }
 
-func TestOpenMakesItsTmpFolderAgain(t *testing.T) {
-	for _, what := range []string{"link", "pipe", "file", "folder"} {
-		t.Run(what, func(t *testing.T) {
-			root := t.TempDir()
-			dir, unchanged := outside(t)
-			plant(t, what, filepath.Join(root, tmpDir), dir)
+// sized reports a folder as the size an earlier job wrote into its inode: ext4 takes any, and walks all of it.
+type sized struct {
+	fs.FileInfo
+	size int64
+}
 
-			err := within(t, func() error {
-				_, err := Open(root, nil)
-				return err
-			})
+func (s sized) Size() int64 { return s.size }
 
-			if err != nil {
+func TestOpenRefusesAFolderTooBigToBeTheStores(t *testing.T) {
+	for _, name := range []string{".", "ac", "cas", "tmp", "cas/00", "ac/ff"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "bazel")
+			if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if left, err := os.ReadDir(filepath.Join(root, tmpDir)); err != nil || len(left) != 0 {
-				t.Fatalf("tmp/ holds %d entries: %v", len(left), err)
+			big := filepath.Join(root, name)
+			lstat := func(p string) (fs.FileInfo, error) {
+				info, err := os.Lstat(p)
+				if err == nil && p == big {
+					return sized{info, maxFolderSize + 1}, nil
+				}
+				return info, err
 			}
-			unchanged()
+			if _, err := openWith(root, nil, lstat); !errors.Is(err, ErrContent) || errors.Is(err, ErrDiskFailed) {
+				t.Fatalf("Open with %s of %d bytes = %v", name, int64(maxFolderSize+1), err)
+			}
+			atLimit := func(p string) (fs.FileInfo, error) {
+				info, err := os.Lstat(p)
+				if err == nil && p == big {
+					return sized{info, maxFolderSize}, nil
+				}
+				return info, err
+			}
+			if _, err := openWith(root, nil, atLimit); err != nil {
+				t.Fatalf("Open with %s of %d bytes = %v", name, int64(maxFolderSize), err)
+			}
 		})
+	}
+}
+
+func TestOpenSweepsWhatAStoppedServerLeft(t *testing.T) {
+	root := t.TempDir()
+	dir, unchanged := outside(t)
+	tmp := filepath.Join(root, tmpDir)
+	for i := range maxLeftovers {
+		plant(t, "file", filepath.Join(tmp, fmt.Sprintf("cas-%d", i)), "")
+	}
+	if err := os.Remove(filepath.Join(tmp, "cas-0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(tmp, "cas-1")); err != nil {
+		t.Fatal(err)
+	}
+	plant(t, "link", filepath.Join(tmp, "link"), filepath.Join(dir, "shadow"))
+	plant(t, "pipe", filepath.Join(tmp, "pipe"), "")
+
+	err := within(t, func() error {
+		_, err := Open(root, nil)
+		return err
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+		t.Fatalf("tmp/ holds %d entries: %v", len(left), err)
+	}
+	unchanged()
+}
+
+func TestOpenRefusesATmpItCannotSweepInBoundedTime(t *testing.T) {
+	t.Run("a folder in it", func(t *testing.T) {
+		root := t.TempDir()
+		plant(t, "folder", filepath.Join(root, tmpDir, "planted"), "")
+		if _, err := Open(root, nil); !errors.Is(err, ErrContent) {
+			t.Fatalf("Open = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, tmpDir, "planted", "inside")); err != nil {
+			t.Fatalf("Open went into the folder: %v", err)
+		}
+	})
+	t.Run("more leftovers than a server leaves", func(t *testing.T) {
+		root := t.TempDir()
+		for i := range maxLeftovers + 1 {
+			plant(t, "file", filepath.Join(root, tmpDir, fmt.Sprintf("cas-%d", i)), "")
+		}
+		if _, err := Open(root, nil); !errors.Is(err, ErrContent) {
+			t.Fatalf("Open = %v", err)
+		}
+	})
+}
+
+func TestAFolderUnderAnEntrysNameIsMovedAsideForTheNextOpen(t *testing.T) {
+	s, root := open(t)
+	action := digest.Of([]byte("action"))
+	plant(t, "folder", s.path(acDir, action), "")
+
+	if _, err := s.GetAction(action); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetAction = %v", err)
+	}
+
+	gone(t, s.path(acDir, action))
+	moved, err := filepath.Glob(filepath.Join(root, tmpDir, "planted-*", "inside"))
+	if err != nil || len(moved) != 1 {
+		t.Fatalf("the folder was emptied here, not moved into tmp: %v, %v", moved, err)
+	}
+	if err := s.PutAction(action, []byte("result")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(root, nil); !errors.Is(err, ErrContent) {
+		t.Fatalf("the next Open = %v; want the disk made again", err)
 	}
 }
 
@@ -366,7 +457,7 @@ func TestTrimFollowsNoFolderAnEarlierJobReplaced(t *testing.T) {
 					return err
 				})
 
-				if !errors.Is(err, ErrNotAFolder) {
+				if !errors.Is(err, ErrContent) {
 					t.Fatalf("trim = %v", err)
 				}
 				unchanged()

@@ -101,8 +101,7 @@ func (g *gate) openStore() (*store.Store, error) {
 	}
 	g.log.Warnf("%v; making the cache disk again, empty", err)
 	// As in Mount, a format cut short by the job ending would leave a half-made file system behind.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(g.ctx), formatTimeout)
-	defer cancel()
+	ctx := context.WithoutCancel(g.ctx)
 	if err := g.disk.Renew(ctx); err != nil {
 		return nil, err
 	}

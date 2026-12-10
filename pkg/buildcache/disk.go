@@ -91,8 +91,16 @@ const (
 	foreign
 )
 
+// Each command gets its own time: a mount that hangs must not use up what the format after it needs.
+func (b *blockDisk) command(ctx context.Context, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, formatTimeout)
+	defer cancel()
+
+	return b.run(ctx, name, args...)
+}
+
 func (b *blockDisk) probe(ctx context.Context, dev string) (contents, string, error) {
-	out, err := b.run(ctx, "blkid", "-p", "-o", "export", dev)
+	out, err := b.command(ctx, "blkid", "-p", "-o", "export", dev)
 	var exit interface{ ExitCode() int }
 	if errors.As(err, &exit) && exit.ExitCode() == 2 { // blkid found no signature
 		return blank, "", nil
@@ -126,7 +134,7 @@ func (b *blockDisk) identify(ctx context.Context, dev string) (contents, error) 
 }
 
 func (b *blockDisk) do(ctx context.Context, name string, args ...string) error {
-	if out, err := b.run(ctx, name, args...); err != nil {
+	if out, err := b.command(ctx, name, args...); err != nil {
 		return fmt.Errorf("%s: %w: %s", name, err, bytes.TrimSpace(out))
 	}
 
@@ -157,8 +165,7 @@ func (b *blockDisk) Mount(ctx context.Context) error {
 		return err
 	}
 	// A format cut short by the job ending would leave a half-made file system behind.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), formatTimeout)
-	defer cancel()
+	ctx = context.WithoutCancel(ctx)
 	kind, err := b.identify(ctx, dev)
 	if err != nil {
 		return err

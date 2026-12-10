@@ -33,8 +33,10 @@ type fakeHost struct {
 	blkidErr   error
 	claimErr   error
 	failMount  int
+	hangMount  int
 	failSync   bool
 	failUmount bool
+	mkfsCtxErr error
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -88,12 +90,24 @@ func (h *fakeHost) claim(string) error {
 	return h.claimErr
 }
 
-func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (h *fakeHost) run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	call := strings.Join(append([]string{name}, args...), " ")
 	h.calls = append(h.calls, strings.ReplaceAll(call, h.root, ""))
+	hang := name == "mount" && h.hangMount > 0
+	if hang {
+		h.hangMount--
+	}
+	h.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	switch name {
+	case "mkfs.ext4":
+		h.mkfsCtxErr = ctx.Err()
 	case "blkid":
 		return []byte(h.blkid), h.blkidErr
 	case "sync":
@@ -196,6 +210,28 @@ func TestMountRemakesACacheThatWillNotMount(t *testing.T) {
 	if got, want := h.ran(), []string{blkidVDC, mountVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
 		t.Fatalf("ran %q, want %q", got, want)
 	}
+}
+
+// A superblock an earlier job wrote can make the mount wait for minutes (multi-mount protection, for one).
+func TestAMountThatHangsLeavesTheFormatItsOwnTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newFakeHost(t)
+		h.plug()
+		h.blkid, h.blkidErr, h.hangMount = "LABEL=wb-cache\nTYPE=ext4\n", nil, 1
+		started := time.Now()
+		if err := h.disk.Mount(t.Context()); err != nil {
+			t.Fatalf("Mount = %v", err)
+		}
+		if took := time.Since(started); took != formatTimeout {
+			t.Fatalf("the mount that hangs was given %s, want %s", took, formatTimeout)
+		}
+		if h.mkfsCtxErr != nil {
+			t.Fatalf("the format ran on a context that was already done: %v", h.mkfsCtxErr)
+		}
+		if got, want := h.ran(), []string{blkidVDC, mountVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
+			t.Fatalf("ran %q, want %q", got, want)
+		}
+	})
 }
 
 func TestMountRefusesWhatIsNotTheCache(t *testing.T) {

@@ -20,18 +20,20 @@ func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, er
 
 func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat func(string) (fs.FileInfo, error)) (int64, error) {
 	// As in Open, a name is opened only once lstat calls it a folder.
-	for _, dir := range []string{root, filepath.Join(root, acDir), filepath.Join(root, casDir)} {
+	tmp := filepath.Join(root, tmpDir)
+	for _, dir := range []string{root, filepath.Join(root, acDir), filepath.Join(root, casDir), tmp} {
 		if err := folder(os.Lstat, dir, false); err != nil {
 			return 0, failure(err)
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(root, tmpDir)); err != nil {
+	// A folder in tmp stays for the next Open, which has the disk made again.
+	if err := sweep(tmp, os.Lstat); diskFailed(err) {
 		return 0, failure(err)
 	}
 	var deleted int64
 	for i := range prefixes {
 		for _, kind := range []string{acDir, casDir} {
-			n, err := trimDir(ctx, filepath.Join(root, kind, prefix((start+i)%prefixes)), cutoff, lstat)
+			n, err := trimDir(ctx, filepath.Join(root, kind, prefix((start+i)%prefixes)), tmp, cutoff, lstat)
 			deleted += n
 			if err != nil {
 				return deleted, err
@@ -42,7 +44,7 @@ func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat f
 	return deleted, nil
 }
 
-func trimDir(ctx context.Context, dir string, cutoff time.Time, lstat func(string) (fs.FileInfo, error)) (int64, error) {
+func trimDir(ctx context.Context, dir, tmp string, cutoff time.Time, lstat func(string) (fs.FileInfo, error)) (int64, error) {
 	if err := folder(os.Lstat, dir, false); err != nil {
 		return 0, failure(err)
 	}
@@ -80,8 +82,10 @@ func trimDir(ctx context.Context, dir string, cutoff time.Time, lstat func(strin
 				continue
 			}
 			switch {
+			case info.IsDir():
+				err = moveAside(p, tmp)
 			case !info.Mode().IsRegular():
-				err = os.RemoveAll(p)
+				err = os.Remove(p)
 			case info.ModTime().After(now):
 				// An entry dated after now would never be trimmed.
 				if err := os.Chtimes(p, now, now); diskFailed(err) {

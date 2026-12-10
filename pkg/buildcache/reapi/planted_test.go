@@ -1,9 +1,13 @@
 package reapi
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc/codes"
@@ -90,5 +94,53 @@ func TestTheDirectoriesOfAnOutputAreBoundedInBytes(t *testing.T) {
 	_, err := c.ac.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{ActionDigest: pd(digest.Of([]byte("walked"))), ActionResult: walked})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("a result too big to check = %v", err)
+	}
+}
+
+// One small result names one tree as many output directories: every one of them is read and checked.
+func TestOneBudgetCoversAllOfAResultsDirectories(t *testing.T) {
+	h := newHarness(t)
+	c := h.client()
+	file := c.upload(t, []byte("the one file"))[0]
+	dir := &repb.Directory{}
+	for i := range 8000 {
+		dir.Files = append(dir.Files, &repb.FileNode{Name: fmt.Sprintf("file-%06d", i), Digest: pd(file)})
+	}
+	tree := marshal(t, &repb.Tree{Root: dir})
+	treeDigest := c.upload(t, tree)[0]
+	fits, over := maxTreeBytes/len(tree), maxTreeBytes/len(tree)+1
+	result := func(outputs int) *repb.ActionResult {
+		ar := &repb.ActionResult{}
+		for i := range outputs {
+			ar.OutputDirectories = append(ar.OutputDirectories, &repb.OutputDirectory{Path: fmt.Sprintf("out-%d", i), TreeDigest: pd(treeDigest)})
+		}
+		return ar
+	}
+	for outputs, want := range map[int]codes.Code{fits: codes.OK, over: codes.NotFound} {
+		action := digest.Of([]byte(fmt.Sprint("action ", outputs)))
+		planted := marshal(t, result(outputs))
+		h.plant("ac", action, planted)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		_, err := c.ac.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: pd(action)})
+		cancel()
+		if status.Code(err) != want {
+			t.Fatalf("a result of %d bytes naming a tree of %d bytes %d times = %v, want %s", len(planted), len(tree), outputs, err, want)
+		}
+	}
+}
+
+func TestALookupOfManyBlobsStopsWhenItsCallerIsGone(t *testing.T) {
+	h := newHarness(t)
+	refs := make([]digest.Digest, 3*presentBatch)
+	for i := range refs {
+		refs[i] = digest.Of([]byte(fmt.Sprint("absent ", i)))
+	}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := present(gone, h.store, refs, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("present for a caller that is gone = %v", err)
+	}
+	if err := present(t.Context(), h.store, refs, false); !errors.Is(err, errIncomplete) {
+		t.Fatalf("present = %v", err)
 	}
 }

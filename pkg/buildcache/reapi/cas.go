@@ -191,8 +191,8 @@ func (c *cas) GetTree(req *repb.GetTreeRequest, srv repb.ContentAddressableStora
 		return err
 	}
 
-	page, size, offset := &repb.GetTreeResponse{}, int64(0), 0
-	for n, err := range directories(ctx, st, root) {
+	page, size, offset, budget := &repb.GetTreeResponse{}, int64(0), 0, int64(maxTreeBytes)
+	for n, err := range directories(ctx, st, root, &budget) {
 		switch {
 		case err == nil:
 		case n.d == root && errors.Is(err, store.ErrNotFound):
@@ -230,10 +230,11 @@ type node struct {
 	dir *repb.Directory
 }
 
-// A directory that fails to read is yielded with its error, and the walk goes on without its subtree.
-func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.Seq2[node, error] {
+// A directory that fails to read is yielded with its error, and the walk goes on without its subtree. budget is the
+// bytes of directories the caller may still read; the walk takes what it reads out of it.
+func directories(ctx context.Context, st *store.Store, root digest.Digest, budget *int64) iter.Seq2[node, error] {
 	return func(yield func(node, error) bool) {
-		queue, seen, read := []digest.Digest{root}, map[digest.Digest]bool{root: true}, int64(0)
+		queue, seen := []digest.Digest{root}, map[digest.Digest]bool{root: true}
 		for len(queue) > 0 {
 			if err := ctx.Err(); err != nil {
 				yield(node{}, err)
@@ -241,7 +242,7 @@ func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.
 			}
 			n := node{d: queue[0], dir: &repb.Directory{}}
 			queue = queue[1:]
-			if read += n.d.Size; read > maxTreeBytes {
+			if *budget -= n.d.Size; *budget < 0 {
 				yield(node{}, errTooBig)
 				return
 			}
@@ -274,9 +275,6 @@ func directories(ctx context.Context, st *store.Store, root digest.Digest) iter.
 }
 
 func readProto(st *store.Store, d digest.Digest, msg proto.Message) error {
-	if d.Size > maxTreeBytes {
-		return fmt.Errorf("%s: %w", d, errTooBig)
-	}
 	b, err := st.Get(d)
 	if err != nil {
 		return fmt.Errorf("%s: %w", d, err)

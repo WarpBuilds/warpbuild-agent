@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis/build/bazel/semver"
@@ -86,7 +87,7 @@ func completeResult(ctx context.Context, st *store.Store, action digest.Digest) 
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := present(st, refs, false); err != nil {
+	if err := present(ctx, st, refs, false); err != nil {
 		return nil, 0, err
 	}
 	st.Touch(refs...)
@@ -112,7 +113,7 @@ func (a *actionCache) UpdateActionResult(ctx context.Context, req *repb.UpdateAc
 	}
 	refs, err := references(ctx, st, req.ActionResult)
 	if err == nil {
-		err = present(st, refs, true)
+		err = present(ctx, st, refs, true)
 	}
 	switch {
 	case err == nil:
@@ -135,13 +136,18 @@ func (a *actionCache) UpdateActionResult(ctx context.Context, req *repb.UpdateAc
 	return req.ActionResult, nil
 }
 
-func present(st *store.Store, ds []digest.Digest, touch bool) error {
-	missing, err := st.Missing(ds, touch)
-	if err != nil {
-		return err
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("%w: %d, such as %s", errIncomplete, len(missing), missing[0])
+func present(ctx context.Context, st *store.Store, ds []digest.Digest, touch bool) error {
+	for batch := range slices.Chunk(ds, presentBatch) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		missing, err := st.Missing(batch, touch)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("%w: such as %s", errIncomplete, missing[0])
+		}
 	}
 
 	return nil
@@ -149,6 +155,8 @@ func present(st *store.Store, ds []digest.Digest, touch bool) error {
 
 func references(ctx context.Context, st *store.Store, ar *repb.ActionResult) ([]digest.Digest, error) {
 	var refs []digest.Digest
+	// One budget for all the output directories: a small result can name one big tree a thousand times.
+	budget := int64(maxTreeBytes)
 	add := func(pd *repb.Digest) error {
 		if pd == nil {
 			return nil
@@ -174,7 +182,7 @@ func references(ctx context.Context, st *store.Store, ar *repb.ActionResult) ([]
 		if err := add(dir.TreeDigest); err != nil {
 			return nil, err
 		}
-		dirs, walked, err := outputDirectories(ctx, st, dir)
+		dirs, walked, err := outputDirectories(ctx, st, dir, &budget)
 		if err != nil {
 			return nil, err
 		}
@@ -191,12 +199,15 @@ func references(ctx context.Context, st *store.Store, ar *repb.ActionResult) ([]
 	return refs, nil
 }
 
-func outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDirectory) ([]*repb.Directory, []digest.Digest, error) {
+func outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDirectory, budget *int64) ([]*repb.Directory, []digest.Digest, error) {
 	var dirs []*repb.Directory
 	if dir.TreeDigest != nil {
 		td, err := fromProto(dir.TreeDigest)
 		if err != nil {
 			return nil, nil, err
+		}
+		if *budget -= td.Size; *budget < 0 {
+			return nil, nil, fmt.Errorf("%s: %w", td, errTooBig)
 		}
 		tree := &repb.Tree{}
 		if err := readProto(st, td, tree); err != nil {
@@ -214,7 +225,7 @@ func outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDir
 	if err != nil {
 		return nil, nil, err
 	}
-	walked, visited, err := walk(ctx, st, root)
+	walked, visited, err := walk(ctx, st, root, budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -222,10 +233,10 @@ func outputDirectories(ctx context.Context, st *store.Store, dir *repb.OutputDir
 	return append(dirs, walked...), visited, nil
 }
 
-func walk(ctx context.Context, st *store.Store, root digest.Digest) ([]*repb.Directory, []digest.Digest, error) {
+func walk(ctx context.Context, st *store.Store, root digest.Digest, budget *int64) ([]*repb.Directory, []digest.Digest, error) {
 	var dirs []*repb.Directory
 	var visited []digest.Digest
-	for n, err := range directories(ctx, st, root) {
+	for n, err := range directories(ctx, st, root, budget) {
 		if err != nil {
 			return nil, nil, err
 		}

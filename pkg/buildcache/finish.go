@@ -125,8 +125,8 @@ type trimmed struct {
 	err error
 }
 
-// The trim looks at its deadline between entries. One step that hangs, such as removing a folder of a million files an
-// earlier job planted, must not keep the unmount from running: a VM that is killed saves no disk.
+// The trim looks at its deadline between entries. One step that hangs must not keep finish from returning: sandboxd
+// kills a guest that is slow to power off, and a killed VM saves no disk.
 func (f finisher) trimWithin(ctx context.Context, root string, cutoff time.Time) (int64, error) {
 	done := make(chan trimmed, 1)
 	go func() {
