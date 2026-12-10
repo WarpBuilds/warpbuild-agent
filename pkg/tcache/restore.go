@@ -41,6 +41,14 @@ const (
 	slowFactor   = 2
 	minSlowAfter = 1500 * time.Millisecond
 	failWait     = 100 * time.Millisecond
+	// The cache step gives up on a download after 5 seconds with no data. A piece can take longer
+	// than that, even with more tries next to it. So the last keepBack bytes of each piece are
+	// held back, and while the next piece is not there, trickle of them go to the client every
+	// trickleEvery. That keeps the client waiting for up to a minute. When the next piece is
+	// there in time, the bytes held back go out with it, so nothing is slower.
+	keepBack     = 64 << 10
+	trickle      = 1 << 10
+	trickleEvery = time.Second
 	// windowTime is how long the pieces in flight of one download may take to arrive together.
 	windowTime = 2 * time.Second
 	// A download always may keep 2 fetched pieces waiting for its client. Every piece more comes
@@ -253,9 +261,29 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	var onStorage, onClient time.Duration
 	var written int64
 	var failed error
+	// held is the piece whose last bytes, tail, the client does not have yet.
+	var held, tail []byte
+	flush := http.NewResponseController(w).Flush
 	for c := range pieces {
 		t := time.Now()
-		p := <-c
+		var p piece
+		for waiting := true; waiting; {
+			select {
+			case p = <-c:
+				waiting = false
+			case <-time.After(trickleEvery):
+				if failed == nil && len(tail) > 0 {
+					n := min(trickle, len(tail))
+					if _, failed = w.Write(tail[:n]); failed == nil {
+						failed = flush()
+					}
+					tail = tail[n:]
+					if failed != nil {
+						cancel()
+					}
+				}
+			}
+		}
 		onStorage += time.Since(t)
 		if failed != nil {
 			continue
@@ -264,9 +292,15 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 			failed = p.err
 		} else {
 			t = time.Now()
-			_, failed = w.Write(p.data)
+			if _, failed = w.Write(tail); failed == nil {
+				keep := min(keepBack, len(p.data))
+				_, failed = w.Write(p.data[:len(p.data)-keep])
+				if held != nil {
+					piecePool.Put(held[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
+				}
+				held, tail = p.data, p.data[len(p.data)-keep:]
+			}
 			onClient += time.Since(t)
-			piecePool.Put(p.data[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
 		}
 		if failed != nil {
 			cancel()
@@ -285,6 +319,9 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 				// The VM's downloads hold as many pieces as they may. This one goes on at its window.
 			}
 		}
+	}
+	if failed == nil {
+		_, failed = w.Write(tail)
 	}
 	log.Logger().Infof("transparent cache: download of %d bytes ended after %s: waited %s for storage, %s for the client",
 		end-start+1, time.Since(began).Round(time.Millisecond), onStorage.Round(time.Millisecond), onClient.Round(time.Millisecond))

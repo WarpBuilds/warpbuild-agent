@@ -368,6 +368,60 @@ func TestRestoreStalledPiece(t *testing.T) {
 	}
 }
 
+// Storage is slow on one piece for every try, longer than the 5 s after which the cache step gives
+// up on a download with no data. The client must still get data all the way, and the whole file.
+func TestRestoreSlowPieceKeepsTheClientWaiting(t *testing.T) {
+	file := randomBytes(4 * pieceSize)
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	began := time.Now()
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", 2*pieceSize)) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Until(began.Add(7 * time.Second))):
+			}
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	resp, err := http.Get(res["signed_download_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body []byte
+	var longest time.Duration
+	buf := make([]byte, 32<<10)
+	for last := time.Now(); ; last = time.Now() {
+		n, err := resp.Body.Read(buf)
+		longest = max(longest, time.Since(last))
+		body = append(body, buf[:n]...)
+		if err != nil {
+			break
+		}
+	}
+	if !bytes.Equal(body, file) {
+		t.Fatalf("got %d bytes, want %d", len(body), len(file))
+	}
+	if longest > 4*time.Second {
+		t.Errorf("the client waited %v for data, and gives up after 5 s", longest)
+	}
+}
+
 func TestRestoreHeadAndPastTheEnd(t *testing.T) {
 	file := randomBytes(3 * pieceSize)
 	base := startRestore(t, file)
