@@ -72,7 +72,6 @@ type server struct {
 	budget    chan struct{} // places of the downloads' windows past their own 2, see download
 	running   atomic.Int32  // downloads that are fetching pieces, see share
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
-	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
 	// githubURL is GitHub's real results address for this job. The job hook sets it once.
 	githubURL atomic.Pointer[url.URL]
@@ -152,6 +151,11 @@ func localCaller(caller netip.Addr, own []netip.Addr, inside []netip.Prefix) boo
 }
 
 func newHandler(opts Options) http.Handler {
+	_, handler := newServer(opts)
+	return handler
+}
+
+func newServer(opts Options) (*server, http.Handler) {
 	// Pieces of a file go to storage over many connections at once. Keep them open and resume
 	// TLS sessions, because new handshakes burn CPU. HTTP/2 is off: it would put every piece on
 	// one connection.
@@ -189,7 +193,7 @@ func newHandler(opts Options) http.Handler {
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
 		})
 		mux.HandleFunc("/", s.forward)
-		return mux
+		return s, mux
 	}
 	// The cache calls are served for clients that send JSON: actions/cache and BuildKit. A client
 	// that sends protobuf, as sccache does, is passed on to GitHub's cache like any other call.
@@ -211,7 +215,7 @@ func newHandler(opts Options) http.Handler {
 	mux.HandleFunc("POST "+twirpPrefix+"GetCacheEntryDownloadURL", jsonOnly(s.getDownloadURL))
 	mux.HandleFunc("GET /download/{id}", s.download)
 	mux.HandleFunc("/", s.forward)
-	return mux
+	return s, mux
 }
 
 // memoryLimit is what the cache server tries to stay under. It is not a hard stop: past it the
