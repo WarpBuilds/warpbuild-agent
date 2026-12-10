@@ -48,6 +48,8 @@ type fakeBackend struct {
 	urls int
 	// failCommit answers every commit with an error.
 	failCommit bool
+	// commits is how many commits came.
+	commits int
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -119,6 +121,7 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		json.NewDecoder(r.Body).Decode(&req)
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.commits++
 		if f.failCommit {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

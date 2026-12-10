@@ -292,3 +292,36 @@ func TestSpooledSaveLeavesDockerAlone(t *testing.T) {
 		t.Fatalf("the index was saved though a layer was given up")
 	}
 }
+
+// A second finalize, while the save answered early is still going to storage, is answered at once
+// like the first, and the save is committed once.
+func TestSpooledSaveSecondFinalize(t *testing.T) {
+	backend, base, uploadURL := startSpooledSave(t, t.TempDir())
+	backend.hold = make(chan struct{})
+	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
+	finalize := func() int {
+		status, _ := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
+		return status
+	}
+	if status := finalize(); status != 200 {
+		t.Fatalf("finalize: status %d", status)
+	}
+	second := make(chan int, 1)
+	go func() { second <- finalize() }()
+	select {
+	case status := <-second:
+		if status != 200 {
+			t.Errorf("second finalize: status %d", status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Errorf("the second finalize waited for storage")
+		defer func() { <-second }()
+	}
+	close(backend.hold)
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=0") {
+		t.Fatalf("wait-saves: %s", got)
+	}
+	if backend.commits != 1 {
+		t.Fatalf("the save was committed %d times", backend.commits)
+	}
+}

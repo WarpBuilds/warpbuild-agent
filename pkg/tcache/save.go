@@ -798,9 +798,20 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := v.(*entry)
+	// A second finalize of a save that was answered early, and is being committed in the
+	// background, gets the same answer. Nothing is committed twice.
+	if e.committing.Load() {
+		finalized(w, s.saved.Load())
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// The same for a finalize that waited here while the first one ended the upload.
+	if _, running := s.entries.Load(id); e.committing.Load() || !running {
+		finalized(w, s.saved.Load())
+		return
+	}
 	e.active.Store(time.Now().UnixNano())
 	defer func() { e.active.Store(time.Now().UnixNano()) }()
 
