@@ -14,18 +14,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
 	"github.com/warpbuilds/warpbuild-agent/pkg/redact"
 )
 
 const (
-	// A download is fetched from storage in pieces of pieceSize, many at once.
-	pieceSize = 8 << 20
-	// downloadSlots is how many pieces the whole VM fetches from storage at once, across every
-	// download. It caps the VM's connections to storage. A download also keeps at most this many
-	// fetched pieces waiting for its client.
-	downloadSlots = 16
+	// A download is fetched from storage in pieces of pieceSize, many at once. Storage is slow to
+	// start on data that was never read, so bigger pieces make the first read of an entry faster.
+	pieceSize = 16 << 20
 	// Bytes from storage are read limitChunk at a time. With a download limit, there is a pause in between.
 	limitChunk = 256 << 10
 	// A try that is slow gets up to slowTries more next to it: some connections to storage are
@@ -39,7 +37,7 @@ const (
 	// before minSlowAfter. Measuring against the usual time keeps a network that is slow as a
 	// whole from having every piece fetched twice.
 	slowFactor   = 2
-	minSlowAfter = 1500 * time.Millisecond
+	minSlowAfter = 3 * time.Second
 	failWait     = 100 * time.Millisecond
 	// The cache step gives up on a download after 5 seconds with no data. A piece can take longer
 	// than that, even with more tries next to it. So the last keepBack bytes of each piece are
@@ -49,13 +47,32 @@ const (
 	keepBack     = 64 << 10
 	trickle      = 1 << 10
 	trickleEvery = time.Second
-	// windowTime is how long the pieces in flight of one download may take to arrive together.
-	windowTime = 2 * time.Second
-	// A download always may keep 2 fetched pieces waiting for its client. Every piece more comes
-	// out of downloadBudget, which all downloads on the VM share, so many downloads at once cannot
-	// fill the VM's memory. One download alone still gets its full window.
-	downloadBudget = 32
 )
+
+// vmMemory reads the VM's memory in bytes, 0 when it cannot be read.
+var vmMemory = func() uint64 {
+	if vm, err := mem.VirtualMemory(); err == nil {
+		return vm.Total
+	}
+	return 0
+}
+
+// placesFor is how many pieces a VM with this much memory fetches from storage at once, across
+// every download. It caps the VM's connections to storage and the memory that downloads hold, see
+// memoryLimit. A place for every 240 MiB, which is 32 on a VM of 8 GB: a VM reports a little less
+// memory than its size. A small VM gets fewer, so the job keeps its memory.
+func placesFor(memory uint64) int {
+	if memory == 0 {
+		return 16
+	}
+	return int(min(max(memory/(240<<20), 8), 32))
+}
+
+// share is how many pieces one download may have asked for and not yet written to its client. The
+// downloads that run on the VM split the places evenly, and each may always have 2.
+func (s *server) share() int {
+	return max(2, cap(s.slots)/int(s.running.Load()))
+}
 
 // getDownloadURL handles GetCacheEntryDownloadURL: look the key up at backend-cache and hand the
 // client a download address on this server.
@@ -213,21 +230,41 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// slot for the fetch only. So a client that stops reading fills its own queue and holds no
 	// slot, and the other downloads on the VM go on.
 	//
-	// The pieces in flight share the link, so they all arrive at about the same time, and the
-	// client then waits for the next group. On a slow link a group of 16 takes longer than the 5
-	// seconds the cache step waits for data. So a download starts with a window of 2 pieces, and
-	// the window grows only as far as the measured speed fills it in windowTime.
-	window, fromBudget := 2, 0
+	// The window is how many pieces the download has asked for and not yet written to its
+	// client. It is open to the download's share from the start. The pieces in flight share the
+	// link, so they all arrive at about the same time, and on a slow link that takes longer than
+	// the 5 seconds the cache step waits for data. The bytes held back keep the client waiting
+	// then, see keepBack, so the window does not have to start small.
+	//
+	// The first 2 places of the window are the download's own. Every place more comes out of
+	// s.budget, which all downloads on the VM share, so many downloads at once cannot fill the
+	// VM's memory.
+	s.running.Add(1)
+	defer s.running.Add(-1)
+	window := 0
 	defer func() {
-		for range fromBudget {
+		for range window - 2 {
 			<-s.budget
 		}
 	}()
-	tokens := make(chan struct{}, downloadSlots)
-	for range window {
-		tokens <- struct{}{}
+	tokens := make(chan struct{}, cap(s.slots))
+	// open opens the window up to the download's share, as far as the budget has places.
+	open := func() {
+		for window < s.share() {
+			if window >= 2 {
+				select {
+				case s.budget <- struct{}{}:
+				default:
+					// The VM's downloads hold as many pieces as they may. This one goes on at its window.
+					return
+				}
+			}
+			window++
+			tokens <- struct{}{}
+		}
 	}
-	pieces := make(chan chan piece, downloadSlots)
+	open()
+	pieces := make(chan chan piece, cap(s.slots))
 	go func() {
 		defer close(pieces)
 		for from := start + int64(len(first)); from <= end; from += pieceSize {
@@ -261,7 +298,6 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// One of them is where a slow download loses its time.
 	began := time.Now()
 	var onStorage, onClient time.Duration
-	var written int64
 	var failed error
 	flush := http.NewResponseController(w).Flush
 	for c := range pieces {
@@ -306,18 +342,15 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			continue
 		}
-		// Give the piece's place back, and one more when the download is fast enough for it.
-		written += int64(len(p.data))
-		tokens <- struct{}{}
-		perSecond := float64(written) / time.Since(began).Seconds()
-		if window < downloadSlots && float64(window*pieceSize) < perSecond*windowTime.Seconds() {
-			select {
-			case s.budget <- struct{}{}:
-				window, fromBudget = window+1, fromBudget+1
-				tokens <- struct{}{}
-			default:
-				// The VM's downloads hold as many pieces as they may. This one goes on at its window.
-			}
+		// The piece's place is free for the next piece. A download that has more than its share,
+		// because others started after it, gives the place to them. One that has less, because
+		// others ended, takes what is free now.
+		if window > s.share() {
+			window--
+			<-s.budget
+		} else {
+			tokens <- struct{}{}
+			open()
 		}
 	}
 	if failed == nil {

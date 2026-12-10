@@ -68,8 +68,9 @@ type server struct {
 	drops    *drops
 
 	downloads sync.Map      // download id -> signed storage URL
-	slots     chan struct{} // see downloadSlots
-	budget    chan struct{} // see downloadBudget
+	slots     chan struct{} // pieces being fetched from storage, see placesFor
+	budget    chan struct{} // places of the downloads' windows past their own 2, see download
+	running   atomic.Int32  // downloads that are fetching pieces, see share
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
 	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
@@ -155,7 +156,8 @@ func newHandler(opts Options) http.Handler {
 	// TLS sessions, because new handshakes burn CPU. HTTP/2 is off: it would put every piece on
 	// one connection.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = downloadSlots
+	places := placesFor(vmMemory())
+	transport.MaxIdleConnsPerHost = places
 	transport.TLSClientConfig = &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(0)}
 	// The answer must start within this time once the request is sent. Without it, a call that
 	// hangs would hang the job's step with it.
@@ -163,7 +165,7 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), budget: make(chan struct{}, places), drops: newDrops(opts.DropsFile)}
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
@@ -213,11 +215,23 @@ func newHandler(opts Options) http.Handler {
 }
 
 // memoryLimit is what the cache server tries to stay under. It is not a hard stop: past it the
-// server gives memory back sooner, so it leaves the VM's memory to the job.
-const memoryLimit = 768 << 20
+// server gives memory back sooner, so it leaves the VM's memory to the job. It has to be above
+// what the server holds when it works as it should, or it would give memory back all the time.
+//
+// Downloads hold pieces of pieceSize: one for each of the places, from the budget that all
+// downloads share, and 3 more for each download, its own 2 and the one whose end is held back.
+// The limit has room for the places and 16 pieces more: 5 downloads at once, or the extra tries
+// of slow pieces, which hold a piece each while they run. On top come 512 MiB for uploads and all
+// the rest: a Docker layer that is being saved holds one part of 64 MiB, other uploads are
+// streamed through.
+//
+// That is 1280 MiB on a VM with 32 places and 896 MiB on one with 8.
+func memoryLimit(places int) int64 {
+	return int64(places+16)*pieceSize + 512<<20
+}
 
 func Start(ctx context.Context, opts Options) error {
-	debug.SetMemoryLimit(memoryLimit)
+	debug.SetMemoryLimit(memoryLimit(placesFor(vmMemory())))
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
