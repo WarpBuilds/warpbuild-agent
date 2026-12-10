@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,7 +35,13 @@ type fakeBackend struct {
 	committed []proxy.S3CompletedPart
 	saved     bool
 	failPuts  int // storage refuses this many part uploads
-	reserves  int // how many reserve calls came
+	// hold makes storage wait before it takes a part, until it is closed. sending is how many
+	// parts storage is taking now, and mostSending the most it took at once.
+	hold                 chan struct{}
+	sending, mostSending int
+	// discard makes storage read the parts and keep nothing.
+	discard  bool
+	reserves int // how many reserve calls came
 	// reserveFails answers every reserve with this status, when set.
 	reserveFails int
 	// urls is how many part addresses a reserve hands out, maxParts when 0.
@@ -72,6 +80,23 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 	mux.HandleFunc("PUT /storage/{n}", func(w http.ResponseWriter, r *http.Request) {
 		var n int
 		fmt.Sscan(r.PathValue("n"), &n)
+		f.mu.Lock()
+		f.sending++
+		f.mostSending = max(f.mostSending, f.sending)
+		hold, discard := f.hold, f.discard
+		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.sending--
+			f.mu.Unlock()
+		}()
+		if hold != nil {
+			<-hold
+		}
+		if discard {
+			io.Copy(io.Discard, r.Body)
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
 		if int64(len(data)) != r.ContentLength {
 			t.Errorf("part %d: no Content-Length", n)
@@ -223,7 +248,7 @@ func TestSaveToolkit(t *testing.T) {
 }
 
 // Blocks smaller than partSize but a whole number of small parts (CACHE_UPLOAD_CHUNK_SIZE of 32 MiB)
-// leave a gap in part numbers after each block, and still save.
+// still save.
 func TestSaveToolkitSmallerBlocks(t *testing.T) {
 	backend, base, uploadURL := startSave(t)
 	blocks := [][]byte{randomBytes(2 * smallPart), randomBytes(2 * smallPart), randomBytes(3 << 20)}
@@ -234,6 +259,128 @@ func TestSaveToolkitSmallerBlocks(t *testing.T) {
 	put(t, uploadURL+"&comp=blocklist", []byte("<BlockList></BlockList>"))
 	finishSave(t, backend, base, fmt.Sprintf(`"%d"`, 4*smallPart+3<<20), bytes.Join(blocks, nil))
 	wantEqualParts(t, backend, 4)
+}
+
+func blockURL(uploadURL string, i int) string {
+	return uploadURL + "&comp=block&blockid=" + base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
+}
+
+// A CACHE_UPLOAD_CHUNK_SIZE other than 64 MiB still saves, with every part but the last the same
+// size: blocks bigger than partSize are cut into small parts, and blocks that are not a whole
+// number of small parts are one part each. The blocks come at once, the last one first.
+func TestSaveToolkitOtherBlockSizes(t *testing.T) {
+	for _, test := range []struct {
+		block, last int
+		want        []int
+	}{
+		{2 * partSize, 20 << 20, []int{smallPart, smallPart, smallPart, smallPart, smallPart, smallPart, smallPart, smallPart, smallPart, 4 << 20}},
+		{40 << 20, 30 << 20, []int{40 << 20, 40 << 20, 30 << 20}},
+	} {
+		backend, base, uploadURL := startSave(t)
+		blocks := [][]byte{randomBytes(test.block), randomBytes(test.last)}
+		if test.block < partSize {
+			blocks = [][]byte{blocks[0], randomBytes(test.block), blocks[1]}
+		}
+		var wg sync.WaitGroup
+		for i := len(blocks) - 1; i >= 0; i-- {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				put(t, blockURL(uploadURL, i), blocks[i])
+			}()
+			time.Sleep(50 * time.Millisecond)
+		}
+		wg.Wait()
+		put(t, uploadURL+"&comp=blocklist", nil)
+		want := bytes.Join(blocks, nil)
+		finishSave(t, backend, base, fmt.Sprintf(`"%d"`, len(want)), want)
+		if got := backend.partSizes(); !slices.Equal(got, test.want) {
+			t.Fatalf("blocks of %d bytes: want parts %v, got %v", test.block, test.want, got)
+		}
+	}
+}
+
+// Blocks under 5 MiB can never be stored as parts. The second block is refused at once with the
+// reason, not the finalize after the whole upload.
+func TestSaveToolkitRefusesSmallBlocks(t *testing.T) {
+	_, _, uploadURL := startSave(t)
+	put(t, blockURL(uploadURL, 0), randomBytes(1<<20))
+	req, _ := http.NewRequest(http.MethodPut, blockURL(uploadURL, 1), bytes.NewReader(randomBytes(1<<20)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest || strings.TrimSpace(string(body)) != textSmallBlocks {
+		t.Fatalf("second small block: %d %q", resp.StatusCode, body)
+	}
+}
+
+// The parts of a save are read into buffers that are used again, so a save does not fill memory
+// with a new buffer for every part.
+func TestSaveUsesItsBuffersAgain(t *testing.T) {
+	backend, _, uploadURL := startSave(t)
+	backend.discard = true
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range 3 {
+		req, _ := http.NewRequest(http.MethodPut, blockURL(uploadURL, i), io.LimitReader(zeros{}, partSize))
+		req.ContentLength = partSize
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("block %d: status %d", i, resp.StatusCode)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 2*partSize {
+		t.Fatalf("3 blocks one after another allocated %d MiB, want about one block of %d MiB", got>>20, partSize>>20)
+	}
+}
+
+// zeros is an endless stream of zero bytes.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// One Docker save sends at most splitParts parts to storage at once, however many buffers are free.
+func TestSaveBuildKitSendsFourPartsAtOnce(t *testing.T) {
+	backend, base, uploadURL := startSave(t)
+	backend.hold = make(chan struct{})
+	block := make([]byte, smallPart)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2 * splitParts {
+			id := make([]byte, 64)
+			binary.BigEndian.PutUint32(id[16:], uint32(i))
+			put(t, uploadURL+"&comp=block&blockid="+base64.StdEncoding.EncodeToString(id), block)
+		}
+	}()
+	// Long enough for every part to reach storage, were there no limit.
+	time.Sleep(500 * time.Millisecond)
+	close(backend.hold)
+	<-done
+	put(t, uploadURL+"&comp=blocklist", nil)
+	finishSave(t, backend, base, fmt.Sprint(2*splitParts*smallPart), bytes.Repeat(block, 2*splitParts))
+	if backend.mostSending != splitParts {
+		t.Fatalf("storage took %d parts at once, want %d", backend.mostSending, splitParts)
+	}
+}
+
+// A try of a part is given the time its bytes need on a slow link, not one fixed time.
+func TestPartTimeoutGrowsWithThePart(t *testing.T) {
+	// 1 megabit a second.
+	if need := smallPart / 125000 * time.Second; partTimeout(smallPart) < need {
+		t.Fatalf("a part of %d bytes gets %s, and needs %s at 1 megabit a second", smallPart, partTimeout(smallPart), need)
+	}
 }
 
 // BuildKit: 1 MiB blocks one after another. size_bytes is a number.
@@ -347,9 +494,6 @@ func TestSaveAfterAGivenUpUpload(t *testing.T) {
 // Only a whole file is committed: a finalize before the client's block list, with a part missing,
 // or with a size that differs from what was stored, is refused and nothing is saved.
 func TestSaveRefusesAnIncompleteUpload(t *testing.T) {
-	blockURL := func(uploadURL string, i int) string {
-		return uploadURL + "&comp=block&blockid=" + base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", i))
-	}
 	refused := func(backend *fakeBackend, base, sizeBytes string) {
 		t.Helper()
 		status, res := twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1","size_bytes":`+sizeBytes+`}`)
@@ -365,10 +509,10 @@ func TestSaveRefusesAnIncompleteUpload(t *testing.T) {
 
 	// Block 1 of 3 never arrived.
 	backend, base, uploadURL = startSave(t)
-	put(t, blockURL(uploadURL, 0), randomBytes(100))
+	put(t, blockURL(uploadURL, 0), randomBytes(smallPart))
 	put(t, blockURL(uploadURL, 2), randomBytes(100))
 	put(t, uploadURL+"&comp=blocklist", nil)
-	refused(backend, base, "300")
+	refused(backend, base, fmt.Sprint(2*smallPart+100))
 
 	// Fewer bytes than the client says.
 	backend, base, uploadURL = startSave(t)
@@ -412,8 +556,13 @@ func TestSaveErrorsForTheJobLog(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, strings.TrimSpace(string(body))
 	}
-	tooFar := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s%012d", "4c7a2e8e-11f6-4a0c-9d3c-5b5e3a1f0b77", maxParts))
-	if status, body := put(uploadURL + "&comp=block&blockid=" + tooFar); status != http.StatusRequestEntityTooLarge || body != textTooLarge {
+	// The first block sets the size of the blocks. With blocks of partSize, block maxParts is over the limit.
+	req, _ := http.NewRequest(http.MethodPut, blockURL(uploadURL, 0), io.LimitReader(zeros{}, partSize))
+	req.ContentLength = partSize
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first block: %v %v", resp, err)
+	}
+	if status, body := put(blockURL(uploadURL, maxParts)); status != http.StatusRequestEntityTooLarge || body != textTooLarge {
 		t.Fatalf("a part over the limit: %d %q", status, body)
 	}
 	unknown := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
