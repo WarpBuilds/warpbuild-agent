@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -178,6 +179,11 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 
 	copyKey := entryKey(req.Key, req.Version)
 	kept := allSpooled && s.keep(e, copyKey, received)
+	// The note is left before the answer, and stays until storage has the save. See answeredPrefix.
+	note := filepath.Join(s.opts.SpoolDir, answeredPrefix+fmt.Sprint(id))
+	if err := os.WriteFile(note, nil, 0o600); err != nil {
+		log.Logger().Warnf("transparent cache: no note left for the early answer of %q: %v", req.Key, err)
+	}
 	finalized(w, s.saved.Add(1))
 
 	s.pending.Add(1)
@@ -195,11 +201,13 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 			s.noSpool.Store(true)
 			s.entries.Delete(id)
 			s.entryIDs.CompareAndDelete(copyKey, id)
-			if kept {
-				s.copies.Delete(copyKey)
+			// A new job may have dropped the copy already. See newJob.
+			if _, ok := s.copies.LoadAndDelete(copyKey); kept && ok {
 				s.kept.Add(-received)
 			}
 			kept = false
+		} else {
+			os.Remove(note)
 		}
 		if !kept {
 			s.removeSpooled(e)
@@ -255,14 +263,66 @@ func (s *server) waitSaves(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "pending=0 failed=%d\n", s.notSaved.Load())
 }
 
-// spoolDirFor is the folder for spooled blocks. A server started again in the middle of a job
-// empties it: the blocks of the last server's saves can no longer be sent.
-func spoolDirFor() string {
-	dir := os.TempDir() + "/warpbuild-transparent-cache"
-	if left, _ := os.ReadDir(dir); len(left) > 0 {
-		log.Logger().Errorf("transparent cache: the cache server started again with %d blocks of saves still on disk. Saves answered before the restart may not be in storage", len(left))
+// answeredPrefix starts the name of the note that each save answered early leaves in the spool
+// folder, until storage has it. A note that is still there when a server starts is a save that
+// the server before it answered and did not store: the new server counts it as failed, so the
+// job's last hook says so in the job log. The drops file does the same for Docker saves.
+const answeredPrefix = "answered-"
+
+// lostSaves is how many notes of early answers are left in the spool folder dir.
+func lostSaves(dir string) int64 {
+	if dir == "" {
+		return 0
 	}
-	os.RemoveAll(dir)
+	notes, _ := filepath.Glob(filepath.Join(dir, answeredPrefix+"*"))
+	return int64(len(notes))
+}
+
+// newJob forgets what belongs to the job before: its copies on disk, and how its saves went. The
+// job hook calls ready at the start of every job, and a runner that stays runs many jobs with one
+// server. A save of the job before that is still going to storage is left to go on.
+func (s *server) newJob() {
+	s.copies.Range(func(key, v any) bool {
+		if s.copies.CompareAndDelete(key, v) {
+			l := v.(*localCopy)
+			s.kept.Add(-l.size)
+			for _, b := range l.blocks {
+				os.Remove(b.path)
+			}
+		}
+		return true
+	})
+	s.notSaved.Store(0)
+	s.noSpool.Store(false)
+	if s.opts.SpoolDir == "" {
+		return
+	}
+	notes, _ := filepath.Glob(filepath.Join(s.opts.SpoolDir, answeredPrefix+"*"))
+	for _, note := range notes {
+		v, ok := s.entries.Load(strings.TrimPrefix(filepath.Base(note), answeredPrefix))
+		if !ok || !v.(*entry).committing.Load() {
+			os.Remove(note)
+		}
+	}
+}
+
+// SpoolDir is the folder for spooled blocks. The agent removes it before a job, as a disk saved
+// from an earlier job can hold that job's blocks and notes.
+func SpoolDir() string { return filepath.Join(os.TempDir(), "warpbuild-transparent-cache") }
+
+// spoolDirFor makes dir ready for a server that starts. One started again in the middle of a job
+// removes the blocks in it: the blocks of the last server's saves can no longer be sent. The notes
+// of its early answers stay. See answeredPrefix.
+func spoolDirFor(dir string) string {
+	left, _ := os.ReadDir(dir)
+	for _, f := range left {
+		if !strings.HasPrefix(f.Name(), answeredPrefix) {
+			os.Remove(filepath.Join(dir, f.Name()))
+		}
+	}
+	if len(left) > 0 {
+		log.Logger().Errorf("transparent cache: the cache server started again with %d files of saves still on disk. Saves answered before the restart may not be in storage", len(left))
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Logger().Errorf("transparent cache: saves go straight to storage, no folder for them on disk: %v", err)
 		return ""

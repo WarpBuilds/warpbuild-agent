@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,12 +58,13 @@ func waitSavesAt(t *testing.T, base string) string {
 	return string(body)
 }
 
+// spooledFiles is how many blocks are on disk in dir.
 func spooledFiles(t *testing.T, dir string) int {
-	entries, err := os.ReadDir(dir)
+	blocks, err := filepath.Glob(filepath.Join(dir, "block-*"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(entries)
+	return len(blocks)
 }
 
 // A save is answered once it is on disk, reaches storage in the background, and a restore of the
@@ -323,5 +325,95 @@ func TestSpooledSaveSecondFinalize(t *testing.T) {
 	}
 	if backend.commits != 1 {
 		t.Fatalf("the save was committed %d times", backend.commits)
+	}
+}
+
+// A server started again in the middle of a job, forward-only or not, reports the saves that the
+// server before it answered early and did not store, so the job's last hook can say so.
+func TestSpooledSaveLostInARestart(t *testing.T) {
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	backend.hold = make(chan struct{})
+	release := sync.OnceFunc(func() { close(backend.hold) })
+	t.Cleanup(release)
+	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
+	if status, _ := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20)); status != 200 {
+		t.Fatalf("finalize: status %d", status)
+	}
+
+	// The first server is gone before storage has the save.
+	for _, forwardOnly := range []bool{false, true} {
+		srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token", SpoolDir: spoolDirFor(dir), EarlySaves: true, ForwardOnly: forwardOnly}))
+		if got := waitSavesAt(t, srv.URL); !strings.Contains(got, "pending=0 failed=1") {
+			t.Fatalf("wait-saves after a restart, forward-only %v: %s", forwardOnly, got)
+		}
+		srv.Close()
+	}
+	if n := spooledFiles(t, dir); n != 0 {
+		t.Fatalf("%d blocks left on disk after a restart", n)
+	}
+	release()
+	waitSavesAt(t, base)
+}
+
+// A runner that stays runs many jobs with one server. A new job does not get the copies on disk of
+// the job before, nor its failed saves, and its saves are answered early again.
+func TestSpooledSaveNewJob(t *testing.T) {
+	wait := saveRetryWait
+	saveRetryWait = time.Millisecond
+	t.Cleanup(func() { saveRetryWait = wait })
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	blocks := [][]byte{randomBytes(20 << 20)}
+	save := func(key, uploadURL string) {
+		t.Helper()
+		sendBlocks(t, uploadURL, blocks)
+		if n := spooledFiles(t, dir); n != 1 {
+			t.Fatalf("save of %s: %d blocks on disk, want 1", key, n)
+		}
+		if status, _ := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"%s","version":"v1","size_bytes":"%d"}`, key, 20<<20)); status != 200 {
+			t.Fatalf("finalize of %s: status %d", key, status)
+		}
+	}
+	newJob := func() {
+		t.Helper()
+		resp, err := http.Post(base+"/_warpbuild/ready", "text/plain", strings.NewReader("https://results-receiver.actions.githubusercontent.com/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	// The first job: a save that fails after it was answered.
+	backend.mu.Lock()
+	backend.failCommit = true
+	backend.mu.Unlock()
+	save("k1", uploadURL)
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=1") {
+		t.Fatalf("wait-saves in the first job: %s", got)
+	}
+	backend.mu.Lock()
+	backend.failCommit = false
+	backend.mu.Unlock()
+
+	// The second job: no failed save, and a save that is answered early and kept.
+	newJob()
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=0") {
+		t.Fatalf("wait-saves in the second job: %s", got)
+	}
+	_, res := twirp(t, base, "CreateCacheEntry", `{"key":"k2","version":"v1"}`)
+	save("k2", res["signed_upload_url"].(string))
+	waitSavesAt(t, base)
+	if _, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k2","version":"v1"}`); res["ok"] != true {
+		t.Fatalf("restore in the job that saved: %v", res)
+	}
+
+	// The third job does not get the second job's copy. Nothing is left on disk.
+	newJob()
+	if _, res := twirp(t, base, "GetCacheEntryDownloadURL", `{"key":"k2","version":"v1"}`); res["ok"] != false {
+		t.Fatalf("a new job was served the copy of the job before: %v", res)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Fatalf("%d files left on disk in a new job", len(left))
 	}
 }

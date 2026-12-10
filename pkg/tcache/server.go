@@ -186,6 +186,8 @@ func newHandler(opts Options) http.Handler {
 
 	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
 
+	s.notSaved.Store(lostSaves(opts.SpoolDir))
+
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
 	}
@@ -204,11 +206,15 @@ func newHandler(opts Options) http.Handler {
 	// The agent asks this to see that the server still answers.
 	mux.HandleFunc("GET /_warpbuild/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
 	if opts.ForwardOnly {
-		// No save went through this server, so there is none to wait for.
+		// No save went through this server, so there is none to wait for. The saves that a
+		// server before it answered early and did not store are reported as failed.
 		mux.HandleFunc("POST "+WaitSavesPath, func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = fmt.Fprintln(w, "the cache server only forwards to GitHub, no saves to wait for")
+			_, _ = fmt.Fprintf(w, "pending=0 failed=%d\n", s.notSaved.Load())
 		})
-		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, _ *http.Request) {
+		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, r *http.Request) {
+			if caller, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && caller.Addr().Unmap().IsLoopback() {
+				s.newJob()
+			}
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
 		})
 		mux.HandleFunc("/", s.forward)
@@ -244,8 +250,9 @@ const memoryLimit = 768 << 20
 
 func Start(ctx context.Context, opts Options) error {
 	debug.SetMemoryLimit(memoryLimit)
-	if opts.SpoolDir == "" && !opts.ForwardOnly && opts.EarlySaves {
-		opts.SpoolDir = spoolDirFor()
+	// A forward-only server writes no saves to disk. It reads the notes of early answers there.
+	if opts.SpoolDir == "" && opts.EarlySaves {
+		opts.SpoolDir = spoolDirFor(SpoolDir())
 	}
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -280,6 +287,7 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body must be GitHub's results URL", http.StatusBadRequest)
 		return
 	}
+	s.newJob()
 	// A lookup for a key that does not exist: a miss means backend-cache is up and knows this runner.
 	var res proxy.GetCacheResponse
 	trace := &readyTrace{start: time.Now()}

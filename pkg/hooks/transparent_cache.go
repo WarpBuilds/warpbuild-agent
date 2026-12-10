@@ -116,6 +116,7 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 
 	// A disk saved from an earlier job can hold that job's notes.
 	os.Remove(drops)
+	os.RemoveAll(tcache.SpoolDir())
 	// The job's last hook prints the saves that were given up. An older tools folder has none.
 	earlySaves := false
 	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
