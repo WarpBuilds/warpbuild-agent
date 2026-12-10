@@ -113,6 +113,13 @@ func (s *server) putOrSpool(ctx context.Context, e *entry, first int, each int64
 	}
 
 	e.sentMu.Lock()
+	if e.committing.Load() {
+		// The save was answered while this block came in.
+		e.sentMu.Unlock()
+		f.Close()
+		os.Remove(f.Name())
+		return fmt.Errorf("%w: a block for a save that is already answered", errUnsupported)
+	}
 	if e.spooled == nil {
 		e.spooled = map[int]spooledBlock{}
 	}
@@ -165,9 +172,12 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 	}
 	allSpooled := len(e.parts) == 0
 	sendErr := e.sendErr
+	// From here no block is taken for this save. See putOrSpool.
+	e.committing.Store(true)
 	e.sentMu.Unlock()
 	if sendErr != nil {
 		// Storage already refused a part: the save cannot be committed.
+		e.committing.Store(false)
 		s.removeSpooled(e)
 		twirpError(w, r, http.StatusInternalServerError, "internal", textRefused, sendErr)
 		return
@@ -176,6 +186,7 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 		received += size
 	}
 	if want := strings.Trim(string(req.SizeBytes), `"`); want != "" && want != "null" && want != strconv.FormatInt(received, 10) {
+		e.committing.Store(false)
 		s.removeSpooled(e)
 		twirpError(w, r, http.StatusPreconditionFailed, "failed_precondition", textIncomplete, fmt.Errorf("the upload for key %q has %d bytes, the client sent %s", req.Key, received, want))
 		return
@@ -187,6 +198,7 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 	note := filepath.Join(s.opts.SpoolDir, answeredPrefix+fmt.Sprint(id))
 	if err := os.WriteFile(note, nil, 0o600); err != nil {
 		log.Logger().Warnf("transparent cache: no note left for the save of %q, it is answered when storage has it: %v", req.Key, err)
+		e.committing.Store(false)
 		s.commitLocked(w, r, e, req, id)
 		s.removeSpooled(e)
 		return
@@ -196,7 +208,6 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 	finalized(w, s.saved.Add(1))
 
 	s.pending.Add(1)
-	e.committing.Store(true)
 	go func() {
 		defer s.pending.Add(-1)
 		defer e.committing.Store(false)
