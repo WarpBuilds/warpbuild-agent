@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -200,5 +201,50 @@ func TestSpooledSaveNotKeptWhenFull(t *testing.T) {
 	}
 	if n := spooledFiles(t, dir); n != 0 {
 		t.Fatalf("%d blocks left on disk", n)
+	}
+}
+
+// Blocks on disk that wait for storage hold no memory: their parts are read into the same buffers
+// as every other part, one after another.
+func TestSpooledBlocksUseTheBuffers(t *testing.T) {
+	backend, base, uploadURL := startSpooledSave(t, t.TempDir())
+	backend.discard = true
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range 6 {
+		req, _ := http.NewRequest(http.MethodPut, blockURL(uploadURL, i), io.LimitReader(zeros{}, partSize))
+		req.ContentLength = partSize
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("block %d: status %d", i, resp.StatusCode)
+		}
+	}
+	put(t, uploadURL+"&comp=blocklist", nil)
+	twirp(t, base, "FinalizeCacheEntryUpload", `{"key":"k1","version":"v1"}`)
+	waitSavesAt(t, base)
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > uploadBuffers*smallPart+partSize {
+		t.Fatalf("6 blocks allocated %d MiB, want no more than the buffers: %d MiB", got>>20, uploadBuffers*smallPart>>20)
+	}
+}
+
+// Blocks that are not a whole number of small parts are answered early too, and go to storage from
+// disk as one part each.
+func TestSpooledSaveOtherBlockSize(t *testing.T) {
+	backend, base, uploadURL := startSpooledSave(t, t.TempDir())
+	blocks := [][]byte{randomBytes(40 << 20), randomBytes(10 << 20)}
+	sendBlocks(t, uploadURL, blocks)
+	if status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 50<<20)); status != 200 {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=0") {
+		t.Fatalf("wait-saves: %s", got)
+	}
+	if got := backend.partSizes(); !bytes.Equal(backend.file(t), bytes.Join(blocks, nil)) || len(got) != 2 {
+		t.Fatalf("stored file differs, or its parts are not one per block: %v", got)
 	}
 }

@@ -1,6 +1,7 @@
 package tcache
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -81,14 +82,15 @@ func (e *entry) isSpooled() bool {
 	return len(e.spooled) > 0
 }
 
-// putOrSpool writes block number block to disk and sends it to storage in the background. When
-// that is off, or the disk is short of space, it sends the block directly with putPart.
-func (s *server) putOrSpool(ctx context.Context, e *entry, block int, body io.Reader, size int64) error {
-	if size < 0 || block > 1 && size > partSize {
+// putOrSpool writes size bytes of body to disk and sends them to storage in the background, as
+// parts of each bytes numbered from first. When that is off, or the disk is short of space, it
+// sends them directly with putPart.
+func (s *server) putOrSpool(ctx context.Context, e *entry, first int, each int64, body io.Reader, size int64) error {
+	if size < 0 {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
 	}
 	if s.opts.SpoolDir == "" || s.noSpool.Load() || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
-		return s.putPart(ctx, e, block, body, size)
+		return s.putPart(ctx, e, first, each, body, size)
 	}
 	f, err := os.CreateTemp(s.opts.SpoolDir, "block-*")
 	if err != nil {
@@ -108,28 +110,38 @@ func (s *server) putOrSpool(ctx context.Context, e *entry, block int, body io.Re
 	if e.spooled == nil {
 		e.spooled = map[int]spooledBlock{}
 	}
-	if old, ok := e.spooled[block]; ok {
+	if old, ok := e.spooled[first]; ok {
 		// The client sent this block again.
 		os.Remove(old.path)
 	}
-	e.spooled[block] = spooledBlock{f.Name(), size}
+	e.spooled[first] = spooledBlock{f.Name(), size}
 	e.sentMu.Unlock()
 
 	e.sending.Add(1)
 	go func() {
 		defer e.sending.Done()
+		if each != smallPart {
+			// One part that fits no buffer: it is sent from the file. It takes the place of a
+			// buffer, so no more parts go to storage at once.
+			s.buffers <- struct{}{}
+			s.sendLater(e, first, f, int(size), func() {
+				f.Close()
+				<-s.buffers
+			})
+			return
+		}
 		defer f.Close()
 		for i := int64(0); i*smallPart < max(size, 1); i++ {
-			data := make([]byte, min(smallPart, size-i*smallPart))
-			s.buffers <- struct{}{}
+			// The buffer first: a block that waits for one must not hold memory.
+			data := s.takeBuffer()[:min(smallPart, size-i*smallPart)]
 			if _, err := f.ReadAt(data, i*smallPart); err != nil {
-				<-s.buffers
+				s.giveBuffer(data)
 				e.sentMu.Lock()
 				e.sendErr = cmp.Or(e.sendErr, err)
 				e.sentMu.Unlock()
 				return
 			}
-			s.sendLater(e, (block-1)*splitParts+int(i)+1, data)
+			s.sendLater(e, first+int(i), bytes.NewReader(data), len(data), func() { s.giveBuffer(data) })
 		}
 	}()
 	return nil
