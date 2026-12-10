@@ -13,7 +13,6 @@ echo "GITHUB_BASE_REF=$GITHUB_BASE_REF"
 echo "GITHUB_HEAD_REF=$GITHUB_HEAD_REF"
 echo "GITHUB_REF=$GITHUB_REF"
 echo "GITHUB_REF_TYPE=$GITHUB_REF_TYPE"
-echo "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME"
 echo "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID"
 echo "RUNNER_NAME=$RUNNER_NAME"
 echo "RUNNER_OS=$RUNNER_OS"
@@ -42,7 +41,6 @@ cat <<EOF > warpbuild_body.json
   "repo_head_ref": "$GITHUB_HEAD_REF",
   "repo_ref": "$GITHUB_REF",
   "repo_ref_type": "$GITHUB_REF_TYPE",
-  "event_name": "$GITHUB_EVENT_NAME",
   "repository_id": "$GITHUB_REPOSITORY_ID"
 }
 EOF
