@@ -366,7 +366,16 @@ func TestSaveBuildKitSendsFourPartsAtOnce(t *testing.T) {
 			put(t, uploadURL+"&comp=block&blockid="+base64.StdEncoding.EncodeToString(id), block)
 		}
 	}()
-	// Long enough for every part to reach storage, were there no limit.
+	// Wait for splitParts parts to be at storage, on a slow machine too, then long enough for one
+	// more to get there, were there no limit.
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		backend.mu.Lock()
+		most := backend.mostSending
+		backend.mu.Unlock()
+		if most >= splitParts {
+			break
+		}
+	}
 	time.Sleep(500 * time.Millisecond)
 	close(backend.hold)
 	<-done
