@@ -34,9 +34,6 @@ const (
 	cacheDiskPath = "/dev/disk/by-path/pci-0000:00:06.0"
 	cacheLabel    = "wb-cache"
 	mountinfoPath = "/proc/self/mountinfo"
-	// An earlier job had root in its VM, and its disk is mounted here: no links are followed, no device or setuid file
-	// works, and the superblock does not get to choose a kernel panic on an error.
-	mountOptions = "noatime,nodev,nosuid,noexec,nosymfollow,discard,noinit_itable,errors=remount-ro"
 
 	deviceWait    = 45 * time.Second
 	formatTimeout = 2 * time.Minute
@@ -72,12 +69,12 @@ func HostOptions() Options {
 	}
 }
 
-func (o Options) disk() cacheDisk {
-	return newBlockDisk(o.MountDir)
+func (o Options) disk(logger log.ILogger) cacheDisk {
+	return newBlockDisk(o.MountDir, logger.Warnf)
 }
 
 func Serve(ctx context.Context, opts Options, logger log.ILogger) error {
-	s, err := start(ctx, opts, opts.disk(), opts.report, logger)
+	s, err := start(ctx, opts, opts.disk(logger), opts.report, logger)
 	if err != nil {
 		return err
 	}
@@ -141,6 +138,8 @@ func (s *server) run(ctx context.Context) error {
 			force := time.AfterFunc(stopGrace, s.grpc.Stop)
 			s.grpc.GracefulStop()
 			force.Stop()
+			// A stop that got ahead of Serve leaves the listener to it, and a restart needs the port.
+			<-s.served
 			s.gate.wait(attachDrain)
 			s.log.Infof("stopped serving the Bazel cache")
 			return s.stats.flush()

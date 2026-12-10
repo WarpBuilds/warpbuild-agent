@@ -30,7 +30,7 @@ type finisher struct {
 
 func Finish(ctx context.Context, opts Options, logger log.ILogger) error {
 	servePID, _ := strconv.Atoi(os.Getenv("MAINPID"))
-	f := finisher{opts: opts, disk: opts.disk(), trim: store.Trim, report: opts.report, log: logger}
+	f := finisher{opts: opts, disk: opts.disk(logger), trim: store.Trim, report: opts.report, log: logger}
 
 	return f.finish(ctx, servePID, os.Getenv("SERVICE_RESULT"))
 }

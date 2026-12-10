@@ -2,6 +2,9 @@ package buildcache
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -32,11 +35,13 @@ type fakeHost struct {
 	blkid      string
 	blkidErr   error
 	claimErr   error
-	failMount  int
-	hangMount  int
+	mountErr   error
+	refused    bool
+	hangMount  chan struct{}
+	hang       string
 	failSync   bool
 	failUmount bool
-	mkfsCtxErr error
+	warned     []string
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -48,7 +53,8 @@ func newFakeHost(t *testing.T) *fakeHost {
 	h := &fakeHost{t: t, root: root, blkidErr: exitCode(2)}
 	h.disk = &blockDisk{
 		dir: filepath.Join(root, "mnt", "warpbuild-cache"), byPath: filepath.Join(root, "dev", "disk", "by-path", "pci-0000:00:06.0"),
-		mountinfo: filepath.Join(root, "mountinfo"), run: h.run, claim: h.claim,
+		mountinfo: filepath.Join(root, "mountinfo"), run: h.run, claim: h.claim, mountFS: h.mount,
+		warn: func(format string, args ...any) { h.warned = append(h.warned, fmt.Sprintf(format, args...)) },
 	}
 	if err := os.MkdirAll(filepath.Dir(h.disk.byPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -90,14 +96,28 @@ func (h *fakeHost) claim(string) error {
 	return h.claimErr
 }
 
+// mount fails once with mountErr, the way a late layer or a refused file system fails the first mount only.
+func (h *fakeHost) mount(dev, dir string) (bool, error) {
+	h.mu.Lock()
+	h.calls = append(h.calls, strings.ReplaceAll("mount "+dev+" "+dir, h.root, ""))
+	hang, err, refused := h.hangMount, h.mountErr, h.refused
+	h.mountErr = nil
+	h.mu.Unlock()
+	if hang != nil {
+		<-hang
+	}
+	if err != nil {
+		return refused, err
+	}
+
+	return false, os.MkdirAll(dir, 0o755)
+}
+
 func (h *fakeHost) run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	h.mu.Lock()
 	call := strings.Join(append([]string{name}, args...), " ")
 	h.calls = append(h.calls, strings.ReplaceAll(call, h.root, ""))
-	hang := name == "mount" && h.hangMount > 0
-	if hang {
-		h.hangMount--
-	}
+	hang := name == h.hang
 	h.mu.Unlock()
 	if hang {
 		<-ctx.Done()
@@ -107,7 +127,8 @@ func (h *fakeHost) run(ctx context.Context, name string, args ...string) ([]byte
 	defer h.mu.Unlock()
 	switch name {
 	case "mkfs.ext4":
-		h.mkfsCtxErr = ctx.Err()
+		// A new file system has no multi-mount protection.
+		return nil, os.WriteFile(args[len(args)-1], nil, 0o644)
 	case "blkid":
 		return []byte(h.blkid), h.blkidErr
 	case "sync":
@@ -119,12 +140,6 @@ func (h *fakeHost) run(ctx context.Context, name string, args ...string) ([]byte
 			return []byte("umount: /mnt/warpbuild-cache: target is busy."), exitCode(32)
 		}
 		return nil, os.WriteFile(h.disk.mountinfo, []byte(rootMount), 0o644)
-	case "mount":
-		if h.failMount > 0 {
-			h.failMount--
-			return []byte("mount: wrong fs type, bad option, bad superblock"), exitCode(32)
-		}
-		return nil, os.MkdirAll(args[len(args)-1], 0o755)
 	}
 
 	return nil, nil
@@ -148,11 +163,11 @@ func (h *fakeHost) mountIn(t *testing.T, wait time.Duration) error {
 const (
 	blkidVDC = "blkid -p -o export /dev/vdc"
 	mkfsVDC  = "mkfs.ext4 -q -F -L wb-cache -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/vdc"
-	mountVDC = "mount -t ext4 -o noatime,nodev,nosuid,noexec,nosymfollow,discard,noinit_itable,errors=remount-ro /dev/vdc /mnt/warpbuild-cache"
+	mountVDC = "mount /dev/vdc /mnt/warpbuild-cache"
 )
 
 func TestTheCacheDiskIsAtPCISlot6(t *testing.T) {
-	if b := newBlockDisk("/mnt/warpbuild-cache"); b.byPath != "/dev/disk/by-path/pci-0000:00:06.0" {
+	if b := newBlockDisk("/mnt/warpbuild-cache", nil); b.byPath != "/dev/disk/by-path/pci-0000:00:06.0" {
 		t.Fatalf("the cache disk is looked for at %s", b.byPath)
 	}
 }
@@ -200,36 +215,99 @@ func TestMountKeepsTheCache(t *testing.T) {
 	}
 }
 
-func TestMountRemakesACacheThatWillNotMount(t *testing.T) {
+func TestMountRemakesACacheTheKernelRefuses(t *testing.T) {
 	h := newFakeHost(t)
 	h.plug()
-	h.blkid, h.blkidErr, h.failMount = "LABEL=wb-cache\nTYPE=ext4\n", nil, 1
+	h.blkid, h.blkidErr = "LABEL=wb-cache\nTYPE=ext4\n", nil
+	h.mountErr, h.refused = &fs.PathError{Op: "mount", Path: h.dev("vdc"), Err: syscall.EINVAL}, true
 	if err := h.mountIn(t, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := h.ran(), []string{blkidVDC, mountVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
 		t.Fatalf("ran %q, want %q", got, want)
 	}
+	if len(h.warned) != 1 || !strings.Contains(h.warned[0], "invalid argument; making the cache disk again, empty") {
+		t.Fatalf("a cache was made again without a word: %q", h.warned)
+	}
 }
 
-// A superblock an earlier job wrote can make the mount wait for minutes (multi-mount protection, for one).
-func TestAMountThatHangsLeavesTheFormatItsOwnTime(t *testing.T) {
+// The disk's saved layers are still being fetched when it is mounted, so a block the mount needs can fail to read.
+func TestMountLeavesACacheItCouldNotRead(t *testing.T) {
+	h := newFakeHost(t)
+	h.plug()
+	h.blkid, h.blkidErr = "LABEL=wb-cache\nTYPE=ext4\n", nil
+	h.mountErr = &fs.PathError{Op: "mount", Path: h.dev("vdc"), Err: syscall.EIO}
+	err := h.mountIn(t, time.Second)
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Mount = %v", err)
+	}
+	if got, want := h.ran(), []string{blkidVDC, mountVDC}; !slices.Equal(got, want) {
+		t.Fatalf("ran %q, want %q: a cache whose layer was late was formatted", got, want)
+	}
+}
+
+func superblock(incompat uint32) []byte {
+	b := make([]byte, superblockOffset+incompatOffset+4)
+	binary.LittleEndian.PutUint32(b[superblockOffset+incompatOffset:], incompat)
+
+	return b
+}
+
+// With multi-mount protection on, the kernel waits before it mounts, for as long as the superblock says.
+func TestMountRemakesACacheWithMultiMountProtection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		incompat uint32
+		want     []string
+	}{
+		"on":  {0x2c2 | incompatMMP, []string{blkidVDC, mkfsVDC, mountVDC}},
+		"off": {0x2c2, []string{blkidVDC, mountVDC}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			h.plug()
+			h.blkid, h.blkidErr = "LABEL=wb-cache\nTYPE=ext4\n", nil
+			if err := os.WriteFile(h.dev("vdc"), superblock(tc.incompat), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.mountIn(t, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.ran(); !slices.Equal(got, tc.want) {
+				t.Fatalf("ran %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAMountThatHangsIsGivenUpOnAndNothingIsFormatted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newFakeHost(t)
 		h.plug()
-		h.blkid, h.blkidErr, h.hangMount = "LABEL=wb-cache\nTYPE=ext4\n", nil, 1
+		h.blkid, h.blkidErr, h.hangMount = "LABEL=wb-cache\nTYPE=ext4\n", nil, make(chan struct{})
+		defer close(h.hangMount)
 		started := time.Now()
-		if err := h.disk.Mount(t.Context()); err != nil {
+		err := h.disk.Mount(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "did not finish") {
 			t.Fatalf("Mount = %v", err)
 		}
 		if took := time.Since(started); took != formatTimeout {
 			t.Fatalf("the mount that hangs was given %s, want %s", took, formatTimeout)
 		}
-		if h.mkfsCtxErr != nil {
-			t.Fatalf("the format ran on a context that was already done: %v", h.mkfsCtxErr)
-		}
-		if got, want := h.ran(), []string{blkidVDC, mountVDC, mkfsVDC, mountVDC}; !slices.Equal(got, want) {
+		if got, want := h.ran(), []string{blkidVDC, mountVDC}; !slices.Equal(got, want) {
 			t.Fatalf("ran %q, want %q", got, want)
+		}
+	})
+}
+
+func TestADiskCommandThatHangsIsGivenUpOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newFakeHost(t)
+		h.plug()
+		h.hang = "blkid"
+		started := time.Now()
+		err := h.disk.Mount(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != formatTimeout {
+			t.Fatalf("Mount = %v after %s", err, time.Since(started))
 		}
 	})
 }
