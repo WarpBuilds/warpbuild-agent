@@ -32,7 +32,7 @@ var (
 	keepMax     int64 = 10 << 30
 	keepFreeMin int64 = 10 << 30
 	// waitMax is how long the end of a job waits for saves still going to storage.
-	waitMax = time.Minute
+	waitMax = 2 * time.Minute
 )
 
 // spooledBlock is one block of a save, written to disk.
@@ -87,7 +87,7 @@ func (s *server) putOrSpool(ctx context.Context, e *entry, block int, body io.Re
 	if size < 0 || block > 1 && size > partSize {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
 	}
-	if s.opts.SpoolDir == "" || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
+	if s.opts.SpoolDir == "" || s.noSpool.Load() || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
 		return s.putPart(ctx, e, block, body, size)
 	}
 	f, err := os.CreateTemp(s.opts.SpoolDir, "block-*")
@@ -177,8 +177,9 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 		rec := httptest.NewRecorder()
 		s.commitLocked(rec, r.Clone(context.Background()), e, req, id)
 		if rec.Code != http.StatusOK {
-			log.Logger().Errorf("transparent cache: the save of %q was answered early, then failed in the background: %s", req.Key, strings.TrimSpace(rec.Body.String()))
+			log.Logger().Errorf("transparent cache: the save of %q was answered early, then failed in the background: %s. Later saves of this job are answered when storage has them", req.Key, strings.TrimSpace(rec.Body.String()))
 			s.notSaved.Add(1)
+			s.noSpool.Store(true)
 			s.entries.Delete(id)
 			s.entryIDs.CompareAndDelete(copyKey, id)
 			if kept {
@@ -219,23 +220,26 @@ func (s *server) removeSpooled(e *entry) {
 	e.spooled = nil
 }
 
-// waitSaves answers when every save answered early is in storage, or after waitMax. The agent asks
-// it at the end of the job, before the VM is torn down.
+// waitSaves answers when every save answered early is in storage, or after waitMax. The job's last
+// hook (postrun.sh) asks it, so the job does not end, and the VM is not torn down, before then.
+// The hook reads pending= and failed= from the answer and notes them in the job log.
 func (s *server) waitSaves(w http.ResponseWriter, r *http.Request) {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	end := time.After(waitMax)
+	began, end := time.Now(), time.After(waitMax)
 	for s.pending.Load() > 0 {
 		select {
 		case <-tick.C:
 		case <-end:
-			http.Error(w, fmt.Sprintf("%d saves still going to storage", s.pending.Load()), http.StatusGatewayTimeout)
+			log.Logger().Errorf("transparent cache: %d saves still going to storage after %s at the end of the job", s.pending.Load(), waitMax)
+			http.Error(w, fmt.Sprintf("pending=%d failed=%d", s.pending.Load(), s.notSaved.Load()), http.StatusGatewayTimeout)
 			return
 		case <-r.Context().Done():
 			return
 		}
 	}
-	fmt.Fprintf(w, "all saves are in storage; %d failed after they were answered\n", s.notSaved.Load())
+	log.Logger().Infof("transparent cache: waited %s at the end of the job for saves going to storage; %d failed after they were answered", time.Since(began).Round(time.Millisecond), s.notSaved.Load())
+	fmt.Fprintf(w, "pending=0 failed=%d\n", s.notSaved.Load())
 }
 
 // spoolDirFor is the folder for spooled blocks. A server started again in the middle of a job

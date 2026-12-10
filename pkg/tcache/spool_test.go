@@ -21,7 +21,7 @@ func startSpooledSave(t *testing.T, dir string) (*fakeBackend, string, string) {
 	t.Cleanup(func() { spoolFreeMin, keepFreeMin = free, keepFree })
 
 	backend := newFakeBackend(t)
-	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token", SpoolDir: dir}))
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token", SpoolDir: dir, EarlySaves: true}))
 	t.Cleanup(srv.Close)
 	status, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
 	if status != 200 || res["ok"] != true {
@@ -76,7 +76,7 @@ func TestSpooledSaveAndLocalRestore(t *testing.T) {
 	if status != 200 || res["ok"] != true {
 		t.Fatalf("finalize: status %d, %v", status, res)
 	}
-	if got := waitSavesAt(t, base); !strings.Contains(got, "0 failed") {
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=0") {
 		t.Fatalf("wait-saves: %s", got)
 	}
 	if !bytes.Equal(backend.file(t), file) {
@@ -120,7 +120,7 @@ func TestSpooledSaveFailsInBackground(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("finalize: status %d", status)
 	}
-	if got := waitSavesAt(t, base); !strings.Contains(got, "1 failed") {
+	if got := waitSavesAt(t, base); !strings.Contains(got, "failed=1") {
 		t.Fatalf("wait-saves: %s", got)
 	}
 	if backend.saved {
@@ -131,6 +131,25 @@ func TestSpooledSaveFailsInBackground(t *testing.T) {
 	}
 	if n := spooledFiles(t, dir); n != 0 {
 		t.Fatalf("%d blocks left on disk", n)
+	}
+
+	// After that failure, the job's later saves are answered only when storage has them.
+	backend.mu.Lock()
+	backend.failCommit = false
+	backend.mu.Unlock()
+	status, res := twirp(t, base, "CreateCacheEntry", `{"key":"k2","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	sendBlocks(t, res["signed_upload_url"].(string), blocks)
+	if n := spooledFiles(t, dir); n != 0 {
+		t.Fatalf("a save after the failure was written to disk: %d blocks", n)
+	}
+	if status, res = twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k2","version":"v1","size_bytes":"%d"}`, 20<<20)); status != 200 || res["ok"] != true {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if !backend.saved {
+		t.Fatalf("the save after the failure was not in storage when it was answered")
 	}
 }
 

@@ -330,6 +330,7 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			DownloadLimitMBPerSec: transparentCache.DownloadLimitMBPerSec,
 			GitHubURLFile:         os.Getenv(tcache.GitHubURLFileEnv),
 			DropsFile:             os.Getenv(tcache.DropsEnv),
+			EarlySaves:            os.Getenv(tcache.EarlySavesEnv) != "",
 		}); err != nil {
 			log.Logger().Errorf("failed to start transparent cache: %v", err)
 			return err

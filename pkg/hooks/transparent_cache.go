@@ -33,6 +33,10 @@ const transparentCacheDrops = ".warpbuild-transparent-cache-drops"
 // jobCompletedHook is the script the runner runs at the end of every job.
 const jobCompletedHook = "postrun.sh"
 
+// jobCompletedWait is the function in postrun.sh that waits for saves still going to storage.
+// Saves are answered before storage has them only when the job's last hook has it.
+const jobCompletedWait = "transparent_cache_wait"
+
 // jobHookFunction is the name of the function in prerun.sh that points a job at the cache server.
 const jobHookFunction = "transparent_cache_setup"
 
@@ -113,8 +117,11 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	// A disk saved from an earlier job can hold that job's notes.
 	os.Remove(drops)
 	// The job's last hook prints the saves that were given up. An older tools folder has none.
+	earlySaves := false
 	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
 		addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed)
+		script, _ := os.ReadFile(completed)
+		earlySaves = bytes.Contains(script, []byte(jobCompletedWait))
 	}
 
 	// Marker first, patch second. A patched runner with no marker breaks artifact calls, because
@@ -157,6 +164,9 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 				cmd.Env = append(os.Environ(), tcache.GitHubURLFileEnv+"="+githubURLFile, tcache.DropsEnv+"="+drops)
 				if forwardOnly {
 					cmd.Env = append(cmd.Env, tcache.ForwardOnlyEnv+"=1")
+				}
+				if earlySaves {
+					cmd.Env = append(cmd.Env, tcache.EarlySavesEnv+"=1")
 				}
 				started := time.Now()
 				err := cmd.Start()

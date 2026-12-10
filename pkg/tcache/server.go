@@ -32,6 +32,10 @@ import (
 // ForwardOnlyEnv is set by the agent for a server it starts in forward-only mode.
 const ForwardOnlyEnv = "WARPBUILD_TRANSPARENT_CACHE_FORWARD_ONLY"
 
+// EarlySavesEnv is set by the agent when the job's last hook waits for saves still going to
+// storage. Only then are saves answered before storage has them. See spool.go.
+const EarlySavesEnv = "WARPBUILD_TRANSPARENT_CACHE_EARLY_SAVES"
+
 type Options struct {
 	Port int
 	// CacheBackendHost and AuthToken are used to call backend-cache.
@@ -54,8 +58,10 @@ type Options struct {
 	// DropsFile is where Docker cache saves that were given up are noted. See drops.
 	DropsFile string
 	// SpoolDir is where saves wait on disk for storage. With none, every save is answered only
-	// when storage has it. Start sets it.
+	// when storage has it. Start sets it when EarlySaves is on.
 	SpoolDir string
+	// EarlySaves is on when the job's last hook waits for the saves. See EarlySavesEnv.
+	EarlySaves bool
 }
 
 // WaitSavesPath is where the agent asks the server, at the end of the job, to wait for the saves
@@ -80,6 +86,7 @@ type server struct {
 	kept      atomic.Int64  // bytes in copies
 	pending   atomic.Int64  // saves still going to storage
 	notSaved  atomic.Int64  // saves that failed after they were answered
+	noSpool   atomic.Bool   // set after such a failure: later saves are answered when storage has them
 	slots     chan struct{} // see downloadSlots
 	budget    chan struct{} // see downloadBudget
 	buffers   chan struct{} // see uploadBuffers
@@ -236,7 +243,7 @@ const memoryLimit = 768 << 20
 
 func Start(ctx context.Context, opts Options) error {
 	debug.SetMemoryLimit(memoryLimit)
-	if opts.SpoolDir == "" && !opts.ForwardOnly {
+	if opts.SpoolDir == "" && !opts.ForwardOnly && opts.EarlySaves {
 		opts.SpoolDir = spoolDirFor()
 	}
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
