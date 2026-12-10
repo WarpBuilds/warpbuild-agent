@@ -585,6 +585,15 @@ func TestBlockLayoutLimits(t *testing.T) {
 	if _, _, err := e.layout(context.Background(), maxBytes/(8<<20), 8<<20); !errors.Is(err, errOverLimit) {
 		t.Fatalf("a block past the limit: %v", err)
 	}
+	// A block size that does not divide the limit: the block that crosses it is refused.
+	e = &entry{firstBlock: make(chan struct{})}
+	e.layout(context.Background(), 0, 48<<20)
+	if _, _, err := e.layout(context.Background(), maxBytes/(48<<20), 48<<20); !errors.Is(err, errOverLimit) {
+		t.Fatalf("a block that crosses the limit: %v", err)
+	}
+	if _, _, err := e.layout(context.Background(), maxBytes/(48<<20), maxBytes%(48<<20)); err != nil {
+		t.Fatalf("a last block that ends at the limit: %v", err)
+	}
 	if maxLinks < maxBytes/minPart {
 		t.Fatalf("%d upload links do not cover %d bytes in parts of %d", maxLinks, maxBytes, minPart)
 	}

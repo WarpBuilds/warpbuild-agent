@@ -349,11 +349,16 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		return true
 	})
 
+	// A Docker save only has parts of smallPart, so it needs fewer links.
+	links := uint(maxLinks)
+	if docker {
+		links = maxBytes / smallPart
+	}
 	var res proxy.ReserveCacheResponse
 	err := s.callBackendForSave(r.Context(), "/reserve", proxy.ReserveCacheRequest{
 		CacheKey:       req.Key,
 		CacheVersion:   req.Version,
-		NumberOfChunks: maxLinks,
+		NumberOfChunks: links,
 		ContentType:    "application/octet-stream",
 	}, &res)
 	if err != nil {
@@ -460,7 +465,9 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	case "":
 		// The whole file in one PUT.
-		if err = s.putPart(r.Context(), e, 1, smallPart, r.Body, r.ContentLength); err == nil {
+		if r.ContentLength > maxBytes {
+			err = fmt.Errorf("%w: a file of %d bytes", errOverLimit, r.ContentLength)
+		} else if err = s.putPart(r.Context(), e, 1, smallPart, r.Body, r.ContentLength); err == nil {
 			e.mu.Lock()
 			e.complete = true
 			e.mu.Unlock()
@@ -527,10 +534,10 @@ func (e *entry) layout(ctx context.Context, index int, size int64) (int, int64, 
 		return 0, 0, fmt.Errorf("the first block of the upload did not come")
 	}
 	switch {
-	case int64(index)*e.blockSize >= maxBytes:
-		return 0, 0, fmt.Errorf("%w: block %d of %d bytes", errOverLimit, index, e.blockSize)
 	case size < 0 || size > e.blockSize:
 		return 0, 0, fmt.Errorf("%w: a block of %d bytes, the first block has %d", errUnsupported, size, e.blockSize)
+	case int64(index)*e.blockSize+size > maxBytes:
+		return 0, 0, fmt.Errorf("%w: block %d of %d bytes", errOverLimit, index, e.blockSize)
 	case e.blockSize%smallPart == 0:
 		return index*int(e.blockSize/smallPart) + 1, smallPart, nil
 	case index > 0 && e.blockSize < minPart:
