@@ -178,7 +178,6 @@ func TestSpooledSaveFailsInBackground(t *testing.T) {
 
 // A save whose part storage already refused is refused at the finalize, while the client can say so.
 func TestSpooledSaveRefusedPart(t *testing.T) {
-	fastPartRetries(t)
 	dir := t.TempDir()
 	backend, base, uploadURL := startSpooledSave(t, dir)
 	backend.mu.Lock()
