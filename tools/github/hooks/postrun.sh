@@ -18,7 +18,7 @@ transparent_cache_wait() {
     local port answer pending failed
     port=$(sed -n 's/^port=//p' "$(dirname "$0")/.warpbuild-transparent-cache" 2>/dev/null)
     [ -n "$port" ] || return 0
-    answer=$(curl -s -m 130 -X POST "http://127.0.0.1:$port/_warpbuild/wait-saves") || return 0
+    answer=$(curl -s --noproxy '*' -m 130 -X POST "http://127.0.0.1:$port/_warpbuild/wait-saves") || return 0
     pending=$(echo "$answer" | sed -n 's/.*pending=\([0-9]*\).*/\1/p')
     failed=$(echo "$answer" | sed -n 's/.*failed=\([0-9]*\).*/\1/p')
     if [ "${failed:-0}" -gt 0 ]; then
