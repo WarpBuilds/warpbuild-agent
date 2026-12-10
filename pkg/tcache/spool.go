@@ -91,6 +91,10 @@ func (s *server) putOrSpool(ctx context.Context, e *entry, first int, each int64
 	if size < 0 {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
 	}
+	if e.committing.Load() {
+		// The save is answered and its blocks are going to storage: one more would change them.
+		return fmt.Errorf("%w: a block for a save that is already answered", errUnsupported)
+	}
 	if e.docker || s.opts.SpoolDir == "" || s.noSpool.Load() || freeBytes(s.opts.SpoolDir) < size+spoolFreeMin {
 		return s.putPart(ctx, e, first, each, body, size)
 	}
@@ -177,13 +181,18 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 		return
 	}
 
-	copyKey := entryKey(req.Key, req.Version)
-	kept := allSpooled && s.keep(e, copyKey, received)
 	// The note is left before the answer, and stays until storage has the save. See answeredPrefix.
+	// With no note a server started again could not tell the job that the save was lost, so the
+	// save is then answered when storage has it.
 	note := filepath.Join(s.opts.SpoolDir, answeredPrefix+fmt.Sprint(id))
 	if err := os.WriteFile(note, nil, 0o600); err != nil {
-		log.Logger().Warnf("transparent cache: no note left for the early answer of %q: %v", req.Key, err)
+		log.Logger().Warnf("transparent cache: no note left for the save of %q, it is answered when storage has it: %v", req.Key, err)
+		s.commitLocked(w, r, e, req, id)
+		s.removeSpooled(e)
+		return
 	}
+	copyKey := entryKey(req.Key, req.Version)
+	kept := allSpooled && s.keep(e, copyKey, received)
 	finalized(w, s.saved.Add(1))
 
 	s.pending.Add(1)

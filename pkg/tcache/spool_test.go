@@ -107,6 +107,25 @@ func TestSpooledSaveAndLocalRestore(t *testing.T) {
 	}
 }
 
+// With no room for the note of an early answer, the save is answered when storage has it.
+func TestSpooledSaveWithNoNoteWaitsForStorage(t *testing.T) {
+	dir := t.TempDir()
+	backend, base, uploadURL := startSpooledSave(t, dir)
+	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
+	// No new file can be made in the folder; the blocks in it can still be read.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if !backend.saved {
+		t.Fatalf("the save was answered before storage had it, with no note left")
+	}
+}
+
 // A save whose commit fails after it was answered is not kept, and its blocks leave the disk.
 func TestSpooledSaveFailsInBackground(t *testing.T) {
 	wait := saveRetryWait
