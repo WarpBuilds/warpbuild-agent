@@ -203,7 +203,9 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := w.Write(first); err != nil {
+	// held is the piece whose last bytes, tail, the client does not have yet. See keepBack.
+	held, tail := first, first[len(first)-min(keepBack, len(first)):]
+	if _, err := w.Write(first[:len(first)-len(tail)]); err != nil {
 		return
 	}
 
@@ -261,8 +263,6 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	var onStorage, onClient time.Duration
 	var written int64
 	var failed error
-	// held is the piece whose last bytes, tail, the client does not have yet.
-	var held, tail []byte
 	flush := http.NewResponseController(w).Flush
 	for c := range pieces {
 		t := time.Now()
@@ -388,7 +388,10 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 				running++
 			}
 		case <-slow.C:
-			if slows < slowTries {
+			if running == 0 {
+				// Waiting to make a failed try again: nothing is slow.
+				slow.Reset(slowAfter)
+			} else if slows < slowTries {
 				slows++
 				log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, slows+1)
 				try()

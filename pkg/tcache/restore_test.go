@@ -371,6 +371,13 @@ func TestRestoreStalledPiece(t *testing.T) {
 // Storage is slow on one piece for every try, longer than the 5 s after which the cache step gives
 // up on a download with no data. The client must still get data all the way, and the whole file.
 func TestRestoreSlowPieceKeepsTheClientWaiting(t *testing.T) {
+	// The second piece and a later one: the first piece is sent before the others are asked for.
+	for _, slowPiece := range []int{1, 2} {
+		t.Run(fmt.Sprintf("piece %d", slowPiece+1), func(t *testing.T) { restoreSlowPiece(t, slowPiece) })
+	}
+}
+
+func restoreSlowPiece(t *testing.T, slowPiece int) {
 	file := randomBytes(4 * pieceSize)
 	mux := http.NewServeMux()
 	var backendURL string
@@ -382,7 +389,7 @@ func TestRestoreSlowPieceKeepsTheClientWaiting(t *testing.T) {
 	})
 	began := time.Now()
 	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", 2*pieceSize)) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", slowPiece*pieceSize)) {
 			select {
 			case <-r.Context().Done():
 				return
