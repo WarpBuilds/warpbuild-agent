@@ -41,21 +41,26 @@ func TestTailWriterKeepsTheEnd(t *testing.T) {
 }
 
 // A pre-start hook's variable reaches the runner on both kinds of manager, and a variable the
-// runner already has is kept.
+// runner already has is kept. The caller is told if the runner has its value: saves are answered
+// early only when the runner's end-of-job hook is ours.
 func TestAddRunnerEnv(t *testing.T) {
 	cri := &manager.ManagerOptions{GithubCRI: &manager.GithubCRIOptions{CMDOptions: &manager.CMDOptions{
 		Envs: manager.EnvironmentVariables{{Key: "KEEP", Value: "theirs"}},
 	}}}
-	addRunnerEnv(cri, "NEW", "x")
-	addRunnerEnv(cri, "KEEP", "ours")
+	if !addRunnerEnv(cri, "NEW", "x") || addRunnerEnv(cri, "KEEP", "ours") {
+		t.Fatal("cri: want true for a variable that was added, false for one that was kept")
+	}
 	got := cri.GithubCRI.CMDOptions.Envs
 	if len(got) != 2 || got[0].Value != "theirs" || got[1] != (manager.EnvironmentVariable{Key: "NEW", Value: "x"}) {
 		t.Fatalf("cri: %v", got)
 	}
 
 	t.Setenv("TCACHE_TEST_HOOK", "")
-	addRunnerEnv(&manager.ManagerOptions{Github: &manager.GithubOptions{}}, "TCACHE_TEST_HOOK", "y")
-	if os.Getenv("TCACHE_TEST_HOOK") != "y" {
+	github := &manager.ManagerOptions{Github: &manager.GithubOptions{}}
+	if !addRunnerEnv(github, "TCACHE_TEST_HOOK", "y") || os.Getenv("TCACHE_TEST_HOOK") != "y" {
 		t.Fatal("github: the variable was not set")
+	}
+	if addRunnerEnv(github, "TCACHE_TEST_HOOK", "ours") || os.Getenv("TCACHE_TEST_HOOK") != "y" {
+		t.Fatal("github: want false, and the variable kept, when the runner already has one")
 	}
 }

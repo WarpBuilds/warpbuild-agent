@@ -119,8 +119,9 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	os.RemoveAll(tcache.SpoolDir())
 	// The job's last hook prints the saves that were given up. An older tools folder has none.
 	earlySaves := false
-	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
-		addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed)
+	// Saves are answered early only when the runner runs that hook: with another script already
+	// set for the end of the job, nothing would wait for them.
+	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) && addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed) {
 		script, _ := os.ReadFile(completed)
 		earlySaves = bytes.Contains(script, []byte(jobCompletedWait))
 	}
@@ -242,23 +243,26 @@ func fileExists(path string) bool {
 }
 
 // addRunnerEnv gives the runner a variable, unless it already has one of that name. The runner
-// starts after the pre-start hooks.
-func addRunnerEnv(mo *manager.ManagerOptions, key, value string) {
+// starts after the pre-start hooks. It says if the runner's variable now has this value.
+func addRunnerEnv(mo *manager.ManagerOptions, key, value string) bool {
 	switch {
 	case mo.GithubCRI != nil && mo.GithubCRI.CMDOptions != nil:
 		for _, env := range mo.GithubCRI.CMDOptions.Envs {
 			if env.Key == key {
-				return
+				return env.Value == value
 			}
 		}
 		mo.GithubCRI.CMDOptions.Envs = append(mo.GithubCRI.CMDOptions.Envs, manager.EnvironmentVariable{Key: key, Value: value})
+		return true
 	case mo.Github != nil:
 		// This manager sets the runner's variables on the agent's own process, and the runner
 		// gets them when it starts.
 		if os.Getenv(key) == "" {
 			os.Setenv(key, value)
 		}
+		return os.Getenv(key) == value
 	}
+	return false
 }
 
 // stopReason says why the cache server stopped.
