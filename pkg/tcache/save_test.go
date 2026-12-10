@@ -2,10 +2,12 @@ package tcache
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -568,5 +570,31 @@ func TestSaveErrorsForTheJobLog(t *testing.T) {
 	unknown := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	if status, body := put(uploadURL + "&comp=block&blockid=" + unknown); status != http.StatusBadRequest || body != textUnsupported {
 		t.Fatalf("a block id of another client: %d %q", status, body)
+	}
+}
+
+// The layout of an upload's blocks: no block past the size limit, and no wait without end for a
+// first block that does not come.
+func TestBlockLayoutLimits(t *testing.T) {
+	e := &entry{firstBlock: make(chan struct{})}
+	if _, _, err := e.layout(context.Background(), 0, 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	if first, each, err := e.layout(context.Background(), maxBytes/(8<<20)-1, 8<<20); err != nil || first != maxBytes/(8<<20) || each != 8<<20 {
+		t.Fatalf("the last block under the limit: part %d of %d bytes, %v", first, each, err)
+	}
+	if _, _, err := e.layout(context.Background(), maxBytes/(8<<20), 8<<20); !errors.Is(err, errOverLimit) {
+		t.Fatalf("a block past the limit: %v", err)
+	}
+	if maxLinks < maxBytes/minPart {
+		t.Fatalf("%d upload links do not cover %d bytes in parts of %d", maxLinks, maxBytes, minPart)
+	}
+
+	wait := uploadIdleAfter
+	uploadIdleAfter = 50 * time.Millisecond
+	t.Cleanup(func() { uploadIdleAfter = wait })
+	e = &entry{firstBlock: make(chan struct{})}
+	if _, _, err := e.layout(context.Background(), 3, 8<<20); err == nil {
+		t.Fatal("a block was laid out with no first block")
 	}
 }

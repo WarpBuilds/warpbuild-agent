@@ -43,6 +43,10 @@ const (
 	uploadBuffers = 16
 	// minPart is the smallest part storage takes, but for the last part of a file.
 	minPart = 5 << 20
+	// maxBytes is the most one entry holds, and maxLinks the upload links a save asks for: enough
+	// for maxBytes in parts of minPart.
+	maxBytes = maxParts * partSize
+	maxLinks = maxBytes / minPart
 	// backendTimeout is the longest one call to backend-cache may take.
 	backendTimeout = 30 * time.Second
 	// saveTries is how many times a save asks backend-cache before it gives up.
@@ -349,7 +353,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	err := s.callBackendForSave(r.Context(), "/reserve", proxy.ReserveCacheRequest{
 		CacheKey:       req.Key,
 		CacheVersion:   req.Version,
-		NumberOfChunks: maxParts * splitParts,
+		NumberOfChunks: maxLinks,
 		ContentType:    "application/octet-stream",
 	}, &res)
 	if err != nil {
@@ -475,6 +479,10 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Logger().Errorf("transparent cache: upload failed: %v", err)
 		// The client tries a 500 again, many times. An upload that can never work must not get one.
+		// Its answer is read by the client only after the client has sent the whole block.
+		if errors.Is(err, errOverLimit) || errors.Is(err, errSmallBlocks) || errors.Is(err, errUnsupported) {
+			io.Copy(io.Discard, r.Body)
+		}
 		switch {
 		case errors.Is(err, errOverLimit):
 			http.Error(w, textTooLarge, http.StatusRequestEntityTooLarge)
@@ -514,8 +522,13 @@ func (e *entry) layout(ctx context.Context, index int, size int64) (int, int64, 
 	case <-e.firstBlock:
 	case <-ctx.Done():
 		return 0, 0, ctx.Err()
+	case <-time.After(uploadIdleAfter):
+		// The client is gone, or it sends its first block last, which none does.
+		return 0, 0, fmt.Errorf("the first block of the upload did not come")
 	}
 	switch {
+	case int64(index)*e.blockSize >= maxBytes:
+		return 0, 0, fmt.Errorf("%w: block %d of %d bytes", errOverLimit, index, e.blockSize)
 	case size < 0 || size > e.blockSize:
 		return 0, 0, fmt.Errorf("%w: a block of %d bytes, the first block has %d", errUnsupported, size, e.blockSize)
 	case e.blockSize%smallPart == 0:
@@ -684,8 +697,8 @@ func (s *server) flush(_ context.Context, e *entry, n int) error {
 	if err != nil {
 		return err
 	}
-	if e.nextPart > len(e.upload.PreSignedURLs) {
-		return fmt.Errorf("%w: part %d of %d", errOverLimit, e.nextPart, len(e.upload.PreSignedURLs))
+	if e.nextPart > maxBytes/smallPart {
+		return fmt.Errorf("%w: part %d of %d", errOverLimit, e.nextPart, maxBytes/smallPart)
 	}
 	e.sendSlots <- struct{}{}
 	data := s.takeBuffer()[:n]
