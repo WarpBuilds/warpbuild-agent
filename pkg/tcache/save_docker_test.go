@@ -79,7 +79,6 @@ func wantDrops(t *testing.T, path string, reasons ...string) {
 // committed, the reason is noted, and the build's cache index is not saved either: it would list
 // the layer that is missing.
 func TestDockerSaveGivenUpWhenStorageRefuses(t *testing.T) {
-	fastPartRetries(t)
 	backend := newFakeBackend(t)
 	drops := filepath.Join(t.TempDir(), "drops")
 	base := dockerServer(t, backend, drops)

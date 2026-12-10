@@ -420,7 +420,6 @@ func TestSaveSinglePut(t *testing.T) {
 // stored. Every part but the last must still be exactly smallPart. The blocks do not divide a part
 // evenly.
 func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
-	fastPartRetries(t)
 	backend, base, uploadURL := startSave(t)
 	block := 5 << 20
 	blocks := 30
@@ -446,11 +445,11 @@ func TestSaveBuildKitAfterStorageErrors(t *testing.T) {
 	wantEqualParts(t, backend, blocks*block/smallPart)
 }
 
-// fastPartRetries makes the retries of a part that storage refused quick, for a test.
-func fastPartRetries(t *testing.T) {
-	wait := partRetryWait
+// The retries of a part that storage refused are quick in tests.
+func init() {
+	// For every test, and set once: a part of one test can still be on its way to storage when
+	// the next test starts.
 	partRetryWait = time.Millisecond
-	t.Cleanup(func() { partRetryWait = wait })
 }
 
 // Two builds can export the same layer at once. The second save of a key is told it exists while
