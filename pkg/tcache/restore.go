@@ -1,7 +1,6 @@
 package tcache
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -74,7 +73,8 @@ var vmMemory = func() uint64 {
 // placesFor is how many pieces a VM with this much memory fetches from storage at once, across
 // every download. It caps the VM's connections to storage and the memory that downloads hold, see
 // memoryLimit. A place for every 240 MiB, which is 32 on a VM of 8 GB: a VM reports a little less
-// memory than its size. A small VM gets fewer, so the job keeps its memory.
+// memory than its size. A small VM gets fewer, so the job keeps its memory: 8 on a VM of 2 GB,
+// where the pieces of 8 downloads at once are 272 MiB at most.
 func placesFor(memory uint64) int {
 	if memory == 0 {
 		return 16
@@ -82,10 +82,11 @@ func placesFor(memory uint64) int {
 	return int(min(max(memory/(240<<20), 8), 32))
 }
 
-// share is how many pieces one download may have asked for and not yet written to its client. The
-// downloads that run on the VM split the places evenly, and each may always have 2.
+// share is how many places of the budget one download may hold. The downloads that run on the VM
+// split the places evenly. One that runs alone takes half: a client that stops reading keeps its
+// places, and a second download must still find its share.
 func (s *server) share() int {
-	return max(2, cap(s.slots)/int(s.running.Load()))
+	return max(1, cap(s.budget)/max(2, int(s.running.Load())))
 }
 
 // getDownloadURL handles GetCacheEntryDownloadURL: look the key up at backend-cache and hand the
@@ -143,6 +144,13 @@ type progress struct {
 // Without it every piece is new memory, faster than it is given back.
 var piecePool = sync.Pool{New: func() any { return make([]byte, 0, pieceSize) }}
 
+// recycle keeps the memory of a full piece for the next pieces.
+func recycle(data []byte) {
+	if cap(data) == pieceSize {
+		piecePool.Put(data[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
+	}
+}
+
 // storageLink is the signed storage address of one file, with the lookup that gets a new one.
 type storageLink struct {
 	mu     sync.Mutex
@@ -186,6 +194,12 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	link := v.(*storageLink)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	s.running.Add(1)
+	defer func() {
+		if s.running.Add(-1) == 0 {
+			s.idle.Reset(idleFree)
+		}
+	}()
 
 	// Clients resume with Range or x-ms-range: "bytes=start-" or "bytes=start-end".
 	start, end, ranged := int64(0), int64(-1), false
@@ -210,10 +224,17 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		firstEnd = start
 	}
+	// The first piece takes a slot like every other piece.
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
 	// got counts the bytes that come from storage for this download, and since when.
 	var got atomic.Int64
 	since := time.Now()
 	first, total, status, err := s.fetchPiece(ctx, link, start, firstEnd, &got)
+	<-s.slots
 	if status == http.StatusRequestedRangeNotSatisfiable {
 		if ranged {
 			// A resume at or past the end of the file.
@@ -243,9 +264,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	// held is the piece whose last bytes, tail, the client does not have yet. See keepBack.
-	held, tail := first, first[len(first)-min(keepBack, len(first)):]
-	if _, err := w.Write(first[:len(first)-len(tail)]); err != nil {
+	// tail is the last bytes of the piece before, which the client does not have yet. See
+	// keepBack. They are copied to kept, so the piece's memory is free for the next piece.
+	kept := append([]byte(nil), first[len(first)-min(keepBack, len(first)):]...)
+	tail := kept
+	_, err = w.Write(first[:len(first)-len(tail)])
+	recycle(first)
+	if err != nil {
 		return
 	}
 
@@ -257,16 +282,14 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// client. It follows the speed that storage brings, see windowTime, and is never more than
 	// the download's share or the pieces it still has to ask for.
 	//
-	// The first 2 places of the window are the download's own. Every place more comes out of
-	// s.budget, which all downloads on the VM share, so many downloads at once cannot fill the
-	// VM's memory.
-	s.running.Add(1)
-	defer s.running.Add(-1)
-	window, want := 0, 2
+	// The first place of the window is the download's own, so it always goes on. Every place
+	// more comes out of s.budget, which all downloads on the VM share, so many downloads at once
+	// cannot fill the VM's memory.
+	window, want := 0, 0
 	left := (end - start - int64(len(first)) + pieceSize) / pieceSize
 	// free gives a place of the window back.
 	free := func() {
-		if window--; window >= 2 {
+		if window--; window >= 1 {
 			<-s.budget
 		}
 	}
@@ -278,12 +301,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	tokens := make(chan struct{}, cap(s.slots))
 	// open opens the window as far as the speed allows and the budget has places.
 	open := func() {
-		if d := time.Since(since); d >= rateEvery {
+		// The first piece gives the first speed, however fast it came.
+		if d := time.Since(since); d >= rateEvery || want == 0 {
 			want = max(2, 1+int(float64(got.Swap(0))/d.Seconds()*windowTime.Seconds()/pieceSize))
 			since = time.Now()
 		}
-		for window < min(want, s.share()) && left > 0 {
-			if window >= 2 {
+		for window < min(want, 1+s.share()) && left > 0 {
+			if window >= 1 {
 				select {
 				case s.budget <- struct{}{}:
 				default:
@@ -361,6 +385,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		}
 		onStorage += time.Since(t)
 		if failed != nil {
+			recycle(p.data)
 			continue
 		}
 		if p.err != nil {
@@ -370,11 +395,10 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 			if _, failed = w.Write(tail); failed == nil {
 				keep := min(keepBack, len(p.data))
 				_, failed = w.Write(p.data[:len(p.data)-keep])
-				if held != nil {
-					piecePool.Put(held[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
-				}
-				held, tail = p.data, p.data[len(p.data)-keep:]
+				kept = append(kept[:0], p.data[len(p.data)-keep:]...)
+				tail = kept
 			}
+			recycle(p.data)
 			onClient += time.Since(t)
 		}
 		if failed != nil {
@@ -401,7 +425,8 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 
 // fetchPiece gets bytes from-to of a file from storage, and the file's total size. A try that
 // fails is repeated. A try that is slow gets a second one next to it on another connection, and
-// the first to finish wins: the slow connection is then closed and not used again.
+// the first to finish wins: the slow connection is then closed and not used again. A try next to
+// another holds a piece of memory more, so the VM runs only as many of them as s.spare has room for.
 func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int64, got *atomic.Int64) ([]byte, int64, int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -414,13 +439,16 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 	}
 	results := make(chan result, 1+slowTries+failTries)
 	var mine progress
-	try := func() {
+	try := func(spare bool) {
 		go func() {
 			data, total, status, err := s.fetchPieceOnce(ctx, link, from, to, got, &mine)
+			if spare {
+				<-s.spare
+			}
 			results <- result{data, total, status, err}
 		}()
 	}
-	try()
+	try(false)
 	// The tries are looked at after every wait, see slowFloor.
 	wait := slowAfter
 	slow := time.NewTimer(wait)
@@ -447,7 +475,7 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 		case <-retry:
 			retry = nil
 			if running == 0 {
-				try()
+				try(false)
 				running++
 			}
 		case <-slow.C:
@@ -455,11 +483,16 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 			// limit is what holds the bytes back.
 			crawls := mine.got.Swap(0) < slowFloor*int64(wait/time.Second)
 			if crawls && running > 0 && mine.limited.Load() == 0 && slows < slowTries {
-				slows++
-				log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, slows+1)
-				try()
-				running++
-				wait *= 2
+				select {
+				case s.spare <- struct{}{}:
+					slows++
+					log.Logger().Warnf("transparent cache: bytes %d-%d from storage are slow, try %d on another connection", from, to, slows+1)
+					try(true)
+					running++
+					wait *= 2
+				default:
+					// Other slow pieces have the VM's tries. This one is looked at again after the wait.
+				}
 			}
 			slow.Reset(wait)
 		}
@@ -514,26 +547,37 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 
 	// Read in chunks, no faster than the VM's download limit. The limit is shared by every piece
 	// of every download, so many restores at once on a host cannot fill its network line.
-	// Room for exactly this piece: a buffer that grows by itself ends up twice as large.
-	buf := bytes.NewBuffer(piecePool.Get().([]byte))
-	for {
-		n, err := io.CopyN(buf, resp.Body, limitChunk)
-		if err != nil && err != io.EOF {
+	// Room for exactly what storage sends: a small file takes little memory, and a buffer that
+	// grows by itself ends up twice as large.
+	length := to - from + 1
+	if resp.ContentLength >= 0 {
+		length = min(length, resp.ContentLength)
+	}
+	var data []byte
+	if length == pieceSize {
+		data = piecePool.Get().([]byte)[:length]
+	} else {
+		data = make([]byte, length)
+	}
+	for done := int64(0); done < length; {
+		n, err := io.ReadFull(resp.Body, data[done:min(done+limitChunk, length)])
+		if (err == io.EOF || err == io.ErrUnexpectedEOF) && resp.ContentLength < 0 {
+			// Storage did not say how much it sends: this is all of it.
+			length, err = done+int64(n), nil
+		}
+		if err == nil && s.limit != nil {
+			mine.limited.Add(1)
+			err = s.limit.WaitN(ctx, n)
+			mine.limited.Add(-1)
+		}
+		if err != nil {
+			recycle(data)
 			return nil, 0, resp.StatusCode, err
 		}
-		if s.limit != nil && err == nil {
-			mine.limited.Add(1)
-			err := s.limit.WaitN(ctx, int(n))
-			mine.limited.Add(-1)
-			if err != nil {
-				return nil, 0, resp.StatusCode, err
-			}
-		}
 		// Counted after the wait, so the speed a download measures is the speed the limit lets through.
-		got.Add(n)
-		mine.got.Add(n)
-		if err == io.EOF {
-			return buf.Bytes(), total, resp.StatusCode, nil
-		}
+		got.Add(int64(n))
+		mine.got.Add(int64(n))
+		done += int64(n)
 	}
+	return data[:length], total, resp.StatusCode, nil
 }

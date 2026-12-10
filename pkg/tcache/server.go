@@ -69,8 +69,10 @@ type server struct {
 
 	downloads sync.Map      // download id -> signed storage URL
 	slots     chan struct{} // pieces being fetched from storage, see placesFor
-	budget    chan struct{} // places of the downloads' windows past their own 2, see download
-	running   atomic.Int32  // downloads that are fetching pieces, see share
+	budget    chan struct{} // places of the downloads' windows past their own one, see download
+	spare     chan struct{} // tries that run next to a slow one, see fetchPiece
+	running   atomic.Int32  // downloads that run, see share
+	idle      *time.Timer   // gives memory back after the last download, see freeMemory
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
 
 	// githubURL is GitHub's real results address for this job. The job hook sets it once.
@@ -169,7 +171,9 @@ func newServer(opts Options) (*server, http.Handler) {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), budget: make(chan struct{}, places), drops: newDrops(opts.DropsFile)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), budget: make(chan struct{}, places), spare: make(chan struct{}, spareTries(places)), drops: newDrops(opts.DropsFile)}
+	s.idle = time.AfterFunc(idleFree, s.freeMemory)
+	s.idle.Stop()
 
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
@@ -222,16 +226,33 @@ func newServer(opts Options) (*server, http.Handler) {
 // server gives memory back sooner, so it leaves the VM's memory to the job. It has to be above
 // what the server holds when it works as it should, or it would give memory back all the time.
 //
-// Downloads hold pieces of pieceSize: one for each of the places, from the budget that all
-// downloads share, and 3 more for each download, its own 2 and the one whose end is held back.
-// The limit has room for the places and 16 pieces more: 5 downloads at once, or the extra tries
-// of slow pieces, which hold a piece each while they run. On top come 512 MiB for uploads and all
-// the rest: a Docker layer that is being saved holds one part of 64 MiB, other uploads are
-// streamed through.
+// Downloads hold pieces of pieceSize, and no more than these: one for each of the places, from
+// the budget that all downloads share, one more for each download, its own, and one for each try
+// that runs next to a slow one. The limit has room for 8 downloads at once. On top come 512 MiB
+// for uploads and all the rest: a Docker layer that is being saved holds one part of 64 MiB,
+// other uploads are streamed through.
 //
-// That is 1280 MiB on a VM with 32 places and 896 MiB on one with 8.
+// That is 1216 MiB on a VM with 32 places and 784 MiB on one with 8.
 func memoryLimit(places int) int64 {
-	return int64(places+16)*pieceSize + 512<<20
+	return int64(places+spareTries(places)+8)*pieceSize + 512<<20
+}
+
+// spareTries is how many tries may run next to a slow one at once on a VM with this many places.
+func spareTries(places int) int {
+	return max(1, places/8)
+}
+
+// idleFree is how long after the last download the memory of its pieces goes back to the VM.
+// Long enough that downloads that follow each other use the memory again.
+var idleFree = 5 * time.Second
+
+// freeMemory gives the memory that downloads held back to the VM when none runs. Go would keep
+// it for minutes, and piecePool holds its pieces over two collections.
+func (s *server) freeMemory() {
+	if s.running.Load() == 0 {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 }
 
 func Start(ctx context.Context, opts Options) error {

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -694,10 +695,11 @@ func TestPlacesFollowTheVMsMemory(t *testing.T) {
 			t.Errorf("%d MiB of memory: %d places, want %d", memory>>20, got, want)
 		}
 	}
-	// The limit must have room for what downloads hold: the places and 3 pieces for each download.
-	for _, places := range []int{8, 16, 32} {
-		if limit, held := memoryLimit(places), int64(places+3*4)*pieceSize; limit < held+256<<20 {
-			t.Errorf("%d places: a limit of %d MiB, and 4 downloads alone hold %d MiB", places, limit>>20, held>>20)
+	// The limit must have room for what downloads hold: the places, a piece for each of 8
+	// downloads, and the tries next to slow pieces.
+	for places, tries := range map[int]int{8: 1, 16: 2, 32: 4} {
+		if limit, held := memoryLimit(places), int64(places+8+tries)*pieceSize; limit < held+256<<20 {
+			t.Errorf("%d places: a limit of %d MiB, and 8 downloads alone hold %d MiB", places, limit>>20, held>>20)
 		}
 	}
 }
@@ -711,6 +713,12 @@ type pieceStorage struct {
 	most    int            // the most requests that were in flight at once, over all keys
 	asked   int            // requests so far
 	firsts  int            // requests for a first piece so far
+	// firstsRunning is the requests for a first piece in flight, mostFirsts the most there were.
+	firstsRunning, mostFirsts int
+	// waitFirst is called without mu before a first piece is answered.
+	waitFirst func()
+	// broken is a key whose pieces after the first storage refuses.
+	broken string
 	// arrived is called with mu held when a request has come in, done when it has been answered.
 	// wait is called without mu before a request is answered.
 	arrived, done func(key string, last bool)
@@ -788,10 +796,24 @@ func newPieceStorage(t *testing.T, sizes map[string]int) *pieceStorage {
 				}
 				p.mu.Unlock()
 			}()
+			if key == p.broken {
+				http.Error(w, "broken", http.StatusInternalServerError)
+				return
+			}
 		} else {
 			p.mu.Lock()
 			p.firsts++
+			p.firstsRunning++
+			p.mostFirsts = max(p.mostFirsts, p.firstsRunning)
 			p.mu.Unlock()
+			if p.waitFirst != nil {
+				p.waitFirst()
+			}
+			defer func() {
+				p.mu.Lock()
+				p.firstsRunning--
+				p.mu.Unlock()
+			}()
 		}
 		http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(zeros{}, 0, int64(size)))
 	})
@@ -827,6 +849,23 @@ func (p *pieceStorage) fetchTimed(t *testing.T, base, key string) (int64, time.D
 			return got, longest
 		}
 	}
+}
+
+// eventually waits until ok says yes, and fails the test when it does not in 10 seconds.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 10 s for %s", what)
+		}
+	}
+}
+
+// heap is the memory the test's process holds in use, in bytes.
+func heap() int64 {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }
 
 // vmOf makes the servers of a test run as on a VM with this much memory.
@@ -912,17 +951,17 @@ func TestRestoreSlowStreamsGetManyAtOnce(t *testing.T) {
 	}
 }
 
-// A download that runs alone asks for as many pieces as the VM has places from its start, and
-// never for more.
+// A download that runs alone asks for its whole share from its start, and never for more: its
+// own piece and half of the VM's 8 places.
 func TestRestoreOpensItsWindowFromTheStart(t *testing.T) {
 	smallVM(t)
 	// 12 pieces of 16 MiB.
 	size := 12 * 16 << 20
 	storage := newPieceStorage(t, map[string]int{"alone": size})
-	// Storage answers no piece until 8 are asked for at once, or 2 seconds have passed.
+	// Storage answers no piece until 5 are asked for at once, or 2 seconds have passed.
 	full := make(chan struct{})
 	storage.arrived = func(key string, _ bool) {
-		if storage.running[key] == 8 {
+		if storage.running[key] == 5 {
 			select {
 			case <-full:
 			default:
@@ -947,10 +986,10 @@ func TestRestoreOpensItsWindowFromTheStart(t *testing.T) {
 	storage.mu.Lock()
 	defer storage.mu.Unlock()
 	if gaveUp.Load() {
-		t.Errorf("the download did not ask for 8 pieces at once from its start")
+		t.Errorf("the download did not ask for 5 pieces at once from its start")
 	}
-	if storage.most > 8 {
-		t.Errorf("%d pieces were asked for at once, and the VM has 8 places", storage.most)
+	if storage.most > 5 {
+		t.Errorf("%d pieces were asked for at once, and the download's share is 5", storage.most)
 	}
 	if storage.asked != 11 {
 		t.Errorf("storage was asked for %d pieces after the first, want 11 of 16 MiB", storage.asked)
@@ -990,7 +1029,7 @@ func TestRestoreNoSecondTryUnderTheDownloadLimit(t *testing.T) {
 // A download with few pieces left takes no more places than it has pieces to ask for.
 func TestRestoreTakesNoPlacesItCannotUse(t *testing.T) {
 	smallVM(t)
-	// 5 pieces: the first, and 4 that are asked for at once. 2 of those places are the download's own.
+	// 5 pieces: the first, and 4 that are asked for at once. One of those places is the download's own.
 	size := 5 * pieceSize
 	storage := newPieceStorage(t, map[string]int{"short": size})
 	asked, checked := make(chan struct{}), make(chan struct{})
@@ -1011,8 +1050,8 @@ func TestRestoreTakesNoPlacesItCannotUse(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Error("the download did not ask for its 4 pieces at once")
 	}
-	if n := len(s.budget); n != 2 {
-		t.Errorf("a download with 4 pieces left holds %d places of the budget, want 2", n)
+	if n := len(s.budget); n != 3 {
+		t.Errorf("a download with 4 pieces left holds %d places of the budget, want 3", n)
 	}
 	close(checked)
 	if n := <-done; n != int64(size) {
@@ -1020,47 +1059,47 @@ func TestRestoreTakesNoPlacesItCannotUse(t *testing.T) {
 	}
 }
 
-// A download that started alone holds every place. When a second one starts, the first gives
-// places back until both have half, and no more than the VM's places are ever in flight.
+// A download that started alone holds half of the places and its own. When two more start, the
+// first gives places back until each has a third, and no more than the VM's places are ever in
+// flight.
 func TestRestoreDownloadsShareThePlaces(t *testing.T) {
 	smallVM(t)
-	sizes := map[string]int{"first": 16 * pieceSize, "second": 8 * pieceSize}
+	sizes := map[string]int{"first": 16 * pieceSize, "second": 12 * pieceSize, "third": 12 * pieceSize}
 	storage := newPieceStorage(t, sizes)
-	// The first download's pieces wait until the second download is there.
-	alone, both := make(chan struct{}), make(chan struct{})
-	// While sharing, mostFirst is the most pieces of the first download in flight at once.
-	var sharing, shared bool
-	var mostFirst int
+	// The first download's pieces wait until the others are there.
+	alone, all := make(chan struct{}), make(chan struct{})
+	// The downloads share from when the pieces that the first asked for alone are done, until
+	// another download ends. mostFirst is the most pieces of the first in flight in that time,
+	// of the sharedAsks it asked for.
+	var sharing bool
+	var firstDone, mostFirst, sharedAsks int
 	storage.arrived = func(key string, _ bool) {
-		if key == "first" && storage.running[key] == 8 && !shared {
-			select {
-			case <-alone:
-			default:
-				close(alone)
-			}
+		if key == "first" && storage.running[key] == 5 && firstDone == 0 {
+			close(alone)
 		}
-		if key == "second" && storage.running[key] == 4 && !shared {
-			sharing, shared = true, true
-		}
-		if sharing {
-			mostFirst = max(mostFirst, storage.running["first"])
+		if key == "first" && sharing {
+			sharedAsks++
+			mostFirst = max(mostFirst, storage.running[key])
 		}
 	}
 	storage.done = func(key string, last bool) {
-		// The second download ends after its last piece, and the first may then take every place again.
-		if key == "second" && last {
+		if key == "first" {
+			firstDone++
+			sharing = sharing || firstDone == 5
+		} else if last {
 			sharing = false
 		}
 	}
 	storage.wait = func(string) {
-		<-both
+		<-all
 		time.Sleep(50 * time.Millisecond)
 	}
-	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL}))
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	var wg sync.WaitGroup
-	got := map[string]*int64{"first": new(int64), "second": new(int64)}
+	got := map[string]*int64{"first": new(int64), "second": new(int64), "third": new(int64)}
 	start := func(key string) {
 		wg.Add(1)
 		go func() {
@@ -1072,13 +1111,13 @@ func TestRestoreDownloadsShareThePlaces(t *testing.T) {
 	select {
 	case <-alone:
 	case <-time.After(10 * time.Second):
-		close(both)
-		t.Fatal("a download that runs alone did not ask for 8 pieces at once")
+		close(all)
+		t.Fatal("a download that runs alone did not ask for 5 pieces at once")
 	}
 	start("second")
-	// Time for the second download to get its first piece, which storage answers at once.
-	time.Sleep(200 * time.Millisecond)
-	close(both)
+	start("third")
+	eventually(t, "the three downloads to run", func() bool { return s.running.Load() == 3 })
+	close(all)
 	wg.Wait()
 
 	for key, n := range got {
@@ -1088,13 +1127,277 @@ func TestRestoreDownloadsShareThePlaces(t *testing.T) {
 	}
 	storage.mu.Lock()
 	defer storage.mu.Unlock()
-	if !shared {
-		t.Errorf("the second download never had 4 pieces in flight, half of the VM's 8 places")
+	if sharedAsks == 0 {
+		t.Errorf("the first download asked for no piece while the three ran")
 	}
-	if mostFirst > 4 {
-		t.Errorf("the first download had %d pieces in flight next to the second, want at most 4", mostFirst)
+	if mostFirst > 3 {
+		t.Errorf("the first download had %d pieces in flight next to two others, want at most 3", mostFirst)
 	}
 	if storage.most > 8 {
 		t.Errorf("%d pieces were in flight at once, and the VM has 8 places", storage.most)
+	}
+}
+
+// A small file takes the memory of its bytes, not of a whole piece, and so does a HEAD. A full
+// piece takes the memory of one piece.
+func TestRestoreSmallDownloadsTakeLittleMemory(t *testing.T) {
+	sizes := map[string]int{"big": 3 * pieceSize}
+	for i := range 64 {
+		sizes[fmt.Sprint(i)] = 1000
+	}
+	storage := newPieceStorage(t, sizes)
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"big","version":"v1"}`)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var wg sync.WaitGroup
+	for key, size := range sizes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if size != 1000 {
+				if resp, err := http.Head(res["signed_download_url"].(string)); err != nil || resp.ContentLength != int64(size) {
+					t.Errorf("HEAD: %v, %v", resp, err)
+				}
+			} else if n := storage.fetch(t, srv.URL, key); n != int64(size) {
+				t.Errorf("got %d bytes, want %d", n, size)
+			}
+		}()
+	}
+	wg.Wait()
+	runtime.ReadMemStats(&after)
+	if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 32 {
+		t.Errorf("64 downloads of 1000 bytes and a HEAD took %d MiB of new memory", used)
+	}
+
+	link := &storageLink{url: storage.URL + "/storage/big", issued: time.Now()}
+	data, _, _, err := s.fetchPieceOnce(t.Context(), link, 0, pieceSize-1, new(atomic.Int64), new(progress))
+	if err != nil || len(data) != pieceSize || cap(data) != pieceSize {
+		t.Errorf("a full piece: %d bytes in memory for %d, want %d: %v", len(data), cap(data), pieceSize, err)
+	}
+}
+
+// Many downloads at once hold no more pieces than the VM's places and one for each download.
+func TestRestoreManyDownloadsStayInTheirMemory(t *testing.T) {
+	smallVM(t)
+	sizes := map[string]int{}
+	for i := range 8 {
+		sizes[fmt.Sprint(i)] = 6 * pieceSize
+	}
+	storage := newPieceStorage(t, sizes)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL}))
+	defer srv.Close()
+
+	// What is in use after a collection is what the downloads hold.
+	runtime.GC()
+	runtime.GC()
+	base, most, done := heap(), int64(0), make(chan struct{})
+	var watch sync.WaitGroup
+	watch.Add(1)
+	go func() {
+		defer watch.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+				runtime.GC()
+				most = max(most, heap()-base)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for key, size := range sizes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if n := storage.fetch(t, srv.URL, key); n != int64(size) {
+				t.Errorf("got %d bytes, want %d", n, size)
+			}
+		}()
+	}
+	wg.Wait()
+	close(done)
+	watch.Wait()
+	// 8 places, 8 downloads, one try next to a slow piece, and 4 pieces that wait to be used again.
+	t.Logf("held %d MiB", most>>20)
+	if limit := int64(8+8+1+4) * pieceSize; most > limit {
+		t.Errorf("8 downloads at once held %d MiB, want at most %d MiB", most>>20, limit>>20)
+	}
+}
+
+// After the last download the memory of its pieces is given back, not kept for minutes.
+func TestRestoreGivesMemoryBackWhenIdle(t *testing.T) {
+	old := idleFree
+	idleFree = 100 * time.Millisecond
+	defer func() { idleFree = old }()
+	size := 8 * pieceSize
+	storage := newPieceStorage(t, map[string]int{"big": size})
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL}))
+	defer srv.Close()
+
+	runtime.GC()
+	runtime.GC()
+	base := heap()
+	if n := storage.fetch(t, srv.URL, "big"); n != int64(size) {
+		t.Fatalf("got %d bytes, want %d", n, size)
+	}
+	eventually(t, "the memory of the pieces to be given back", func() bool { return heap() < base+pieceSize })
+}
+
+// However a download ends, it leaves no place, slot or try taken.
+func TestRestorePlacesComeBack(t *testing.T) {
+	smallVM(t)
+	sizes := map[string]int{"ranged": 6 * pieceSize, "empty": 0, "cancelled": 12 * pieceSize, "failed": 6 * pieceSize, "stalled": 12 * pieceSize}
+	storage := newPieceStorage(t, sizes)
+	storage.broken = "failed"
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	open := func(key string, header ...string) *http.Response {
+		_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", fmt.Sprintf(`{"key":%q,"version":"v1"}`, key))
+		req, _ := http.NewRequest(http.MethodGet, res["signed_download_url"].(string), nil)
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	ranged := open("ranged", "Range", "bytes=100-")
+	if n, _ := io.Copy(io.Discard, ranged.Body); n != int64(sizes["ranged"]-100) {
+		t.Errorf("ranged: got %d bytes, want %d", n, sizes["ranged"]-100)
+	}
+	ranged.Body.Close()
+	for _, key := range []string{"empty", "failed"} {
+		if n := storage.fetch(t, srv.URL, key); key == "failed" && n >= int64(sizes[key]) {
+			t.Errorf("failed: got the whole file from storage that refuses its pieces")
+		}
+	}
+	// A client that goes away in the middle.
+	cancelled := open("cancelled")
+	io.CopyN(io.Discard, cancelled.Body, 1<<20)
+	cancelled.Body.Close()
+	// A client that stops reading, and goes away when the download's window is full.
+	stalled := open("stalled")
+	defer stalled.Body.Close()
+	io.CopyN(io.Discard, stalled.Body, 2*pieceSize)
+	eventually(t, "the stalled download to fill its window", func() bool { return len(s.budget) == 4 })
+	stalled.Body.Close()
+
+	eventually(t, "every place, slot and try to come back", func() bool {
+		return s.running.Load() == 0 && len(s.budget) == 0 && len(s.slots) == 0 && len(s.spare) == 0
+	})
+}
+
+// A client that stops reading keeps the pieces its download has. A second download still gets
+// its share of the places.
+func TestRestoreStalledClientLeavesOthersTheirShare(t *testing.T) {
+	// 16 places: a download's share is 8, and its own piece.
+	vmOf(t, 3900<<20)
+	sizes := map[string]int{"stalled": 40 * pieceSize, "second": 12 * pieceSize}
+	storage := newPieceStorage(t, sizes)
+	// Storage answers no piece of the second download until 8 are asked for at once, or the
+	// test has run for 15 seconds.
+	full, tooLate := make(chan struct{}), time.Now().Add(15*time.Second)
+	storage.arrived = func(key string, _ bool) {
+		if key == "second" && storage.running[key] == 8 {
+			close(full)
+		}
+	}
+	var gaveUp atomic.Bool
+	storage.wait = func(key string) {
+		if key != "second" {
+			return
+		}
+		select {
+		case <-full:
+		case <-time.After(time.Until(tooLate)):
+			gaveUp.Store(true)
+		}
+	}
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"stalled","version":"v1"}`)
+	stalled, err := http.Get(res["signed_download_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Body.Close()
+	io.CopyN(io.Discard, stalled.Body, 2*pieceSize)
+	eventually(t, "the stalled download to take its places", func() bool { return len(s.budget) >= 8 })
+
+	if n := storage.fetch(t, srv.URL, "second"); n != int64(sizes["second"]) {
+		t.Fatalf("got %d bytes, want %d", n, sizes["second"])
+	}
+	if gaveUp.Load() {
+		t.Errorf("next to a download whose client stopped reading, a second one did not get 8 pieces at once")
+	}
+}
+
+// When every piece is slow, only a few get a second try next to them: each one holds a piece of
+// memory more, and storage that is slow for all is not faster on another connection.
+func TestRestoreFewTriesNextToSlowPieces(t *testing.T) {
+	smallVM(t)
+	size := 6 * pieceSize
+	storage := newPieceStorage(t, map[string]int{"slow": size})
+	// Storage answers no piece until the download has looked at its tries once.
+	answer := make(chan struct{})
+	storage.wait = func(string) { <-answer }
+	time.AfterFunc(slowAfter+1500*time.Millisecond, func() { close(answer) })
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL}))
+	defer srv.Close()
+
+	if n := storage.fetch(t, srv.URL, "slow"); n != int64(size) {
+		t.Fatalf("got %d bytes, want %d", n, size)
+	}
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	if storage.most != 6 {
+		t.Errorf("%d requests were in flight at once, want 6: the download's 5 pieces and the VM's one try more", storage.most)
+	}
+}
+
+// The first piece of a download takes a slot like every other piece, so many downloads that
+// start at once ask storage for no more than the VM's places.
+func TestRestoreFirstPiecesTakeSlots(t *testing.T) {
+	smallVM(t)
+	sizes := map[string]int{}
+	for i := range 12 {
+		sizes[fmt.Sprint(i)] = 1000
+	}
+	storage := newPieceStorage(t, sizes)
+	answer := make(chan struct{})
+	storage.waitFirst = func() { <-answer }
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	// Also when the test gives up, so the server can close.
+	release := sync.OnceFunc(func() { close(answer) })
+	defer release()
+
+	var wg sync.WaitGroup
+	for key := range sizes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			storage.fetch(t, srv.URL, key)
+		}()
+	}
+	eventually(t, "the 12 downloads to run with every slot taken", func() bool { return s.running.Load() == 12 && len(s.slots) == 8 })
+	release()
+	wg.Wait()
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	if storage.mostFirsts > 8 {
+		t.Errorf("%d first pieces were asked for at once, and the VM has 8 places", storage.mostFirsts)
 	}
 }
