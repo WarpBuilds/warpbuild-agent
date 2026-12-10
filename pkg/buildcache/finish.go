@@ -237,8 +237,8 @@ func addBlock(path string, port int) error {
 	if rc != "" && !strings.HasSuffix(rc, "\n") {
 		rc += "\n"
 	}
-	rc += fmt.Sprintf("%s\ncommon --remote_cache=grpc://%s:%d\ncommon --experimental_remote_cache_eviction_retries=5\n%s\n",
-		blockBegin, loopback, port, blockEnd)
+	rc += fmt.Sprintf("%s\n%s\ncommon --remote_cache=grpc://%s:%d\ncommon --experimental_remote_cache_eviction_retries=5\n%s\n",
+		blockBegin, blockNote, loopback, port, blockEnd)
 	if rc == string(b) {
 		return nil
 	}

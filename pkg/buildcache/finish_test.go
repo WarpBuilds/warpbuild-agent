@@ -412,7 +412,7 @@ func TestFinishToldToStop(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
 	ft := newFinishTest(t, true, used)
-	serve := exec.Command("sh", "-c", "sleep 30 & trap 'kill $!; sleep 0.3; exit 0' TERM; echo ready; wait")
+	serve := exec.Command("sh", "-c", "trap 'sleep 0.3; exit 0' TERM; echo ready; while :; do sleep 0.05; done")
 	out, err := serve.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

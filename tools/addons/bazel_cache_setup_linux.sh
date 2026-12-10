@@ -78,5 +78,5 @@ fi
 started=1
 $sudo_cmd "$systemctl_cmd" start "$unit" || skip "$unit did not become ready"
 
-log "Bazel remote cache configured at 127.0.0.1:$(cat "$port_file"); $mode"
+log "Bazel remote cache configured at 127.0.0.1:$(cat "$port_file") for Bazel 6.3 or later; $mode"
 exit 0

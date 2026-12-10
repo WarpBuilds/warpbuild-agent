@@ -125,7 +125,8 @@ func (h *host) run(env map[string]string) string {
 }
 
 func block(port string) string {
-	return begin + "\ncommon --remote_cache=grpc://127.0.0.1:" + port + "\ncommon --experimental_remote_cache_eviction_retries=5\n" + end + "\n"
+	return begin + "\n# Needs Bazel 6.3 or later. To turn this off, remove bazel.cache=true from runs-on.\ncommon --remote_cache=grpc://127.0.0.1:" + port +
+		"\ncommon --experimental_remote_cache_eviction_retries=5\n" + end + "\n"
 }
 
 var bazelrcs = map[string]string{"no block": otherRC, "a leftover block": otherRC + block("1")}
@@ -155,7 +156,7 @@ func TestBazelCacheSetupWritesConfig(t *testing.T) {
 	if got, want := h.systemctl(), strings.Repeat(calls, 2); got != want {
 		t.Fatalf("systemctl calls:\n%s\nwant:\n%s", got, want)
 	}
-	if !strings.Contains(out, "configured at 127.0.0.1:"+fakePort+"; this job's cache is saved") {
+	if !strings.Contains(out, "configured at 127.0.0.1:"+fakePort+" for Bazel 6.3 or later; this job's cache is saved") {
 		t.Fatalf("output:\n%s", out)
 	}
 	if got := h.read("etc/bazel.bazelrc"); got != otherRC {

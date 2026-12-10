@@ -25,6 +25,7 @@ const (
 	loopback   = "127.0.0.1"
 	writeEnv   = "WARPBUILD_BAZEL_CACHE_WRITE"
 	blockBegin = "# BEGIN warpbuild bazel cache"
+	blockNote  = "# Needs Bazel 6.3 or later. To turn this off, remove bazel.cache=true from runs-on."
 	blockEnd   = "# END warpbuild bazel cache"
 	statsLine  = "warpbuild-bazel-cache-stats "
 	// Recorded when an attach starts, so a job stopped mid-attach still reports one.
