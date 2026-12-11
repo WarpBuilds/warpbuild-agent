@@ -184,8 +184,17 @@ func TestSpooledSaveRefusedPart(t *testing.T) {
 	backend.failPuts = 1 << 20
 	backend.mu.Unlock()
 	sendBlocks(t, uploadURL, [][]byte{randomBytes(20 << 20)})
-	// The part is tried partTries times, a few milliseconds apart.
-	time.Sleep(time.Second)
+	// The part is tried partTries times. Wait for the last try, however slow the machine, and for
+	// the failure to be noted.
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		backend.mu.Lock()
+		tried := 1<<20 - backend.failPuts
+		backend.mu.Unlock()
+		if tried >= partTries {
+			break
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
 	status, res := twirp(t, base, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, 20<<20))
 	if status != http.StatusInternalServerError {
 		t.Fatalf("finalize: status %d, %v", status, res)
