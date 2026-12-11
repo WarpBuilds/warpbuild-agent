@@ -154,14 +154,28 @@ type progress struct {
 	limited atomic.Int32 // tries that wait for the VM's download limit now
 }
 
-// piecePool holds the memory of pieces that were written to their client, for the next pieces.
-// Without it every piece is new memory, faster than it is given back.
-var piecePool = sync.Pool{New: func() any { return make([]byte, 0, pieceSize) }}
+// takePiece gives the memory for a full piece: one that was written to its client and waits to
+// be used again, or new memory when none waits. Without the pieces that wait every piece is new
+// memory, faster than it is given back. Every download finds them, so new memory is made only
+// when none waits, and the pieces in memory are never more than downloads held at one time. A
+// sync.Pool keeps them apart for each CPU, where the others do not find them: up to two pieces
+// more for every CPU.
+func (s *server) takePiece() []byte {
+	select {
+	case data := <-s.pieces:
+		return data
+	default:
+		return make([]byte, pieceSize)
+	}
+}
 
 // recycle keeps the memory of a full piece for the next pieces.
-func recycle(data []byte) {
+func (s *server) recycle(data []byte) {
 	if cap(data) == pieceSize {
-		piecePool.Put(data[:0]) //nolint:staticcheck // a slice of pieceSize, not worth a pointer
+		select {
+		case s.pieces <- data[:pieceSize]:
+		default:
+		}
 	}
 }
 
@@ -290,7 +304,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	kept := append([]byte(nil), first[len(first)-min(keepBack, len(first)):]...)
 	tail := kept
 	_, err = w.Write(first[:len(first)-len(tail)])
-	recycle(first)
+	s.recycle(first)
 	if err != nil {
 		return
 	}
@@ -406,7 +420,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		}
 		onStorage += time.Since(t)
 		if failed != nil {
-			recycle(p.data)
+			s.recycle(p.data)
 			continue
 		}
 		if p.err != nil {
@@ -419,7 +433,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 				kept = append(kept[:0], p.data[len(p.data)-keep:]...)
 				tail = kept
 			}
-			recycle(p.data)
+			s.recycle(p.data)
 			onClient += time.Since(t)
 		}
 		if failed != nil {
@@ -576,7 +590,7 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 	}
 	var data []byte
 	if length == pieceSize {
-		data = piecePool.Get().([]byte)[:length]
+		data = s.takePiece()
 	} else {
 		data = make([]byte, length)
 	}
@@ -592,7 +606,7 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 			mine.limited.Add(-1)
 		}
 		if err != nil {
-			recycle(data)
+			s.recycle(data)
 			return nil, 0, resp.StatusCode, err
 		}
 		// Counted after the wait, so the speed a download measures is the speed the limit lets through.

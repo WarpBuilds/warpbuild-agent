@@ -91,6 +91,7 @@ type server struct {
 	budget    chan struct{} // places of the downloads' windows past their own one, see download
 	spare     chan struct{} // tries that run next to a slow one, see fetchPiece
 	running   atomic.Int32  // downloads that run, see share
+	pieces    chan []byte   // memory of pieces that waits to be used again, see takePiece
 	idleTimer *time.Timer   // gives memory back after the last download, see freeMemory
 	buffers   chan struct{} // see uploadBuffers
 	idle      chan []byte   // buffers that wait to be used again, see takeBuffer
@@ -192,7 +193,7 @@ func newServer(opts Options) (*server, http.Handler) {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, places), spare: make(chan struct{}, spareTries(places)), drops: newDrops(opts.DropsFile)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, places), spare: make(chan struct{}, spareTries(places)), pieces: make(chan []byte, places+spareTries(places)), drops: newDrops(opts.DropsFile)}
 	s.idleTimer = time.AfterFunc(idleFree, s.freeMemory)
 	s.idleTimer.Stop()
 
@@ -279,10 +280,15 @@ func spareTries(places int) int {
 var idleFree = 5 * time.Second
 
 // freeMemory gives the memory that downloads held back to the VM when none runs. Go would keep
-// it for minutes, and piecePool holds its pieces over two collections.
+// it for minutes, and the pieces that wait to be used again stay until then.
 func (s *server) freeMemory() {
 	if s.running.Load() == 0 {
-		runtime.GC()
+		for range len(s.pieces) {
+			select {
+			case <-s.pieces:
+			default:
+			}
+		}
 		debug.FreeOSMemory()
 	}
 }

@@ -1220,9 +1220,10 @@ func TestRestoreManyDownloadsStayInTheirMemory(t *testing.T) {
 	wg.Wait()
 	close(done)
 	watch.Wait()
-	// 8 places, 8 downloads, one try next to a slow piece, and 4 pieces that wait to be used again.
+	// 8 places, 8 downloads and one try next to a slow piece. The pieces that wait to be used
+	// again are among them. One piece more is room for all the rest.
 	t.Logf("held %d MiB", most>>20)
-	if limit := int64(8+8+1+4) * pieceSize; most > limit {
+	if limit := int64(8+8+1+1) * pieceSize; most > limit {
 		t.Errorf("8 downloads at once held %d MiB, want at most %d MiB", most>>20, limit>>20)
 	}
 }
