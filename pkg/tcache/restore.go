@@ -72,14 +72,15 @@ var vmMemory = func() uint64 {
 
 // placesFor is how many pieces a VM with this much memory fetches from storage at once, across
 // every download. It caps the VM's connections to storage and the memory that downloads hold, see
-// memoryLimit. A place for every 240 MiB, which is 32 on a VM of 8 GB: a VM reports a little less
-// memory than its size. A small VM gets fewer, so the job keeps its memory: 8 on a VM of 2 GB,
-// where the pieces of 8 downloads at once are 272 MiB at most.
+// memoryLimit. A place for every 400 MiB, so the pieces of all the places are 4% of the VM's
+// memory: 10 on a VM of 4 GB, 17 on one of 7 GB and 32 from 13 GB up. A small VM gets fewer, so
+// the job keeps its memory: 8 on a VM of 2 GB, where the pieces of 8 downloads at once are 272 MiB
+// at most.
 func placesFor(memory uint64) int {
 	if memory == 0 {
 		return 16
 	}
-	return int(min(max(memory/(240<<20), 8), 32))
+	return int(min(max(memory/(400<<20), 8), 32))
 }
 
 // share is how many places of the budget one download may hold. The downloads that run on the VM

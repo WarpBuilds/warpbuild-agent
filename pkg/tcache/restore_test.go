@@ -687,8 +687,9 @@ func TestPlacesFollowTheVMsMemory(t *testing.T) {
 	for memory, want := range map[uint64]int{
 		0:          16, // not known
 		1 << 30:    8,
-		3900 << 20: 16, // a VM of 4 GB reports a little less
-		7800 << 20: 32,
+		4 << 30:    10,
+		7 << 30:    17,
+		16 << 30:   32,
 		64 << 30:   32,
 	} {
 		if got := placesFor(memory); got != want {
@@ -697,7 +698,7 @@ func TestPlacesFollowTheVMsMemory(t *testing.T) {
 	}
 	// The limit must have room for what downloads hold: the places, a piece for each of 8
 	// downloads, and the tries next to slow pieces.
-	for places, tries := range map[int]int{8: 1, 16: 2, 32: 4} {
+	for places, tries := range map[int]int{8: 1, 10: 1, 17: 2, 32: 4} {
 		if limit, held := memoryLimit(places), int64(places+8+tries)*pieceSize; limit < held+256<<20 {
 			t.Errorf("%d places: a limit of %d MiB, and 8 downloads alone hold %d MiB", places, limit>>20, held>>20)
 		}
@@ -879,7 +880,7 @@ func vmOf(t *testing.T, memory uint64) {
 func TestRestoreSlowLink(t *testing.T) {
 	for _, c := range []struct{ limitMB, mostAtOnce int }{{15, 12}, {150, 32}} {
 		t.Run(fmt.Sprintf("%d MB a second", c.limitMB), func(t *testing.T) {
-			vmOf(t, 8<<30)
+			vmOf(t, 16<<30)
 			const count = 36
 			storage := newPieceStorage(t, map[string]int{"big": count * pieceSize})
 			srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL, DownloadLimitMBPerSec: c.limitMB}))
@@ -914,7 +915,7 @@ func TestRestoreSlowLink(t *testing.T) {
 // more. The download asks for many pieces at once soon, and no piece is fetched twice for taking
 // long.
 func TestRestoreSlowStreamsGetManyAtOnce(t *testing.T) {
-	vmOf(t, 8<<30)
+	vmOf(t, 16<<30)
 	const count = 16
 	storage := newPieceStorage(t, map[string]int{"unread": count * pieceSize})
 	// A piece takes 4 seconds.
@@ -1299,7 +1300,7 @@ func TestRestorePlacesComeBack(t *testing.T) {
 // its share of the places.
 func TestRestoreStalledClientLeavesOthersTheirShare(t *testing.T) {
 	// 16 places: a download's share is 8, and its own piece.
-	vmOf(t, 3900<<20)
+	vmOf(t, 6400<<20)
 	sizes := map[string]int{"stalled": 40 * pieceSize, "second": 12 * pieceSize}
 	storage := newPieceStorage(t, sizes)
 	// Storage answers no piece of the second download until 8 are asked for at once, or the
