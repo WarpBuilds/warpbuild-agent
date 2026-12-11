@@ -83,12 +83,18 @@ func TestDockerSaveGivenUpWhenStorageRefuses(t *testing.T) {
 	drops := filepath.Join(t.TempDir(), "drops")
 	base := dockerServer(t, backend, drops)
 
-	backend.failPuts = 1000
+	// The parts of a Docker save go to storage in the background, so the fake is changed under its lock.
+	setFailPuts := func(n int) {
+		backend.mu.Lock()
+		backend.failPuts = n
+		backend.mu.Unlock()
+	}
+	setFailPuts(1000)
 	dockerSave(t, base, "buildkit-blob-1-sha256:aaa", 70<<20)
 	if backend.saved {
 		t.Fatal("a refused layer was committed")
 	}
-	backend.failPuts = 0
+	setFailPuts(0)
 	dockerSave(t, base, "index-scope-1-scope", 1000)
 	if backend.saved || backend.reserves != 1 {
 		t.Fatalf("the index was saved after a layer was given up: saved %v, %d reserves", backend.saved, backend.reserves)
