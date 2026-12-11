@@ -193,6 +193,26 @@ func TestActionsCacheSaveStillReportsAFailure(t *testing.T) {
 	wantDrops(t, drops)
 }
 
+// A key that another runner is saving now is refused at once as already_exists, for both clients.
+func TestSaveOfAKeyAnotherRunnerIsSaving(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.reserveFails = http.StatusConflict
+	drops := filepath.Join(t.TempDir(), "drops")
+	base := dockerServer(t, backend, drops)
+
+	for _, agent := range []string{"actions/cache-4.0.3", ""} {
+		backend.reserves = 0
+		status, res := twirpAs(t, agent, base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+		if status != http.StatusConflict || res["code"] != "already_exists" {
+			t.Fatalf("create as %q: status %d, %v", agent, status, res)
+		}
+		if backend.reserves != 1 {
+			t.Fatalf("create as %q: want 1 try at backend-cache, got %d", agent, backend.reserves)
+		}
+	}
+	wantDrops(t, drops)
+}
+
 // The note survives in the file for the job's last hook, one reason per line.
 func TestDropsFileHasOneReasonPerLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "drops")

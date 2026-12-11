@@ -373,7 +373,10 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	}, &res)
 	if err != nil {
 		// A saved key must be already_exists, not ok:false: BuildKit loops on a refused save.
-		if strings.Contains(err.Error(), duplicateRequestCode) {
+		// backend-cache answers 409 when another runner is saving the key now. That is told the
+		// same way, so the client does not ask again.
+		var backendErr *backendError
+		if strings.Contains(err.Error(), duplicateRequestCode) || (errors.As(err, &backendErr) && backendErr.status == http.StatusConflict) {
 			twirpError(w, r, http.StatusConflict, "already_exists", "this key is already saved", err)
 			return
 		}
