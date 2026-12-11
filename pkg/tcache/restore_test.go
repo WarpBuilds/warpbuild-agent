@@ -368,6 +368,67 @@ func TestRestoreStalledPiece(t *testing.T) {
 	}
 }
 
+// Storage is slow on one piece for every try, longer than the 5 s after which the cache step gives
+// up on a download with no data. The client must still get data all the way, and the whole file.
+func TestRestoreSlowPieceKeepsTheClientWaiting(t *testing.T) {
+	// The second piece and a later one: the first piece is sent before the others are asked for.
+	for _, slowPiece := range []int{1, 2} {
+		t.Run(fmt.Sprintf("piece %d", slowPiece+1), func(t *testing.T) { restoreSlowPiece(t, slowPiece) })
+	}
+}
+
+func restoreSlowPiece(t *testing.T, slowPiece int) {
+	file := randomBytes(4 * pieceSize)
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	began := time.Now()
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", slowPiece*pieceSize)) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Until(began.Add(7 * time.Second))):
+			}
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	resp, err := http.Get(res["signed_download_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body []byte
+	var longest time.Duration
+	buf := make([]byte, 32<<10)
+	for last := time.Now(); ; last = time.Now() {
+		n, err := resp.Body.Read(buf)
+		longest = max(longest, time.Since(last))
+		body = append(body, buf[:n]...)
+		if err != nil {
+			break
+		}
+	}
+	if !bytes.Equal(body, file) {
+		t.Fatalf("got %d bytes, want %d", len(body), len(file))
+	}
+	if longest > 4*time.Second {
+		t.Errorf("the client waited %v for data, and gives up after 5 s", longest)
+	}
+}
+
 func TestRestoreHeadAndPastTheEnd(t *testing.T) {
 	file := randomBytes(3 * pieceSize)
 	base := startRestore(t, file)
@@ -574,5 +635,42 @@ func TestGitHubAddressSurvivesARestart(t *testing.T) {
 	defer other.Close()
 	if _, body := get(t, other.URL+call); string(body) != "/backup"+call {
 		t.Fatalf("with an address that is not GitHub's: %q", body)
+	}
+}
+
+// Storage refuses one piece several times in a row, more than a piece used to be tried. The piece
+// is tried again after a short wait each time, and the client gets the whole file.
+func TestRestorePieceRefusedSeveralTimes(t *testing.T) {
+	file := randomBytes(4 * pieceSize)
+	var refused atomic.Int32
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", 2*pieceSize)) && refused.Load() < failTries {
+			refused.Add(1)
+			http.Error(w, "slow down", http.StatusServiceUnavailable)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	_, body := get(t, res["signed_download_url"].(string))
+	if !bytes.Equal(body, file) {
+		t.Fatalf("got %d bytes, want %d", len(body), len(file))
+	}
+	if n := refused.Load(); n != failTries {
+		t.Errorf("storage refused the piece %d times, want %d", n, failTries)
 	}
 }
