@@ -33,6 +33,10 @@ const transparentCacheDrops = ".warpbuild-transparent-cache-drops"
 // jobCompletedHook is the script the runner runs at the end of every job.
 const jobCompletedHook = "postrun.sh"
 
+// jobCompletedWait is the function in postrun.sh that waits for saves still going to storage.
+// Saves are answered before storage has them only when the job's last hook has it.
+const jobCompletedWait = "transparent_cache_wait"
+
 // jobHookFunction is the name of the function in prerun.sh that points a job at the cache server.
 const jobHookFunction = "transparent_cache_setup"
 
@@ -112,9 +116,14 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 
 	// A disk saved from an earlier job can hold that job's notes.
 	os.Remove(drops)
+	os.RemoveAll(tcache.SpoolDir())
 	// The job's last hook prints the saves that were given up. An older tools folder has none.
-	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) {
-		addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed)
+	earlySaves := false
+	// Saves are answered early only when the runner runs that hook: with another script already
+	// set for the end of the job, nothing would wait for them.
+	if completed := filepath.Join(filepath.Dir(jobHook), jobCompletedHook); fileExists(completed) && addRunnerEnv(opts.ManagerOptions, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED", completed) {
+		script, _ := os.ReadFile(completed)
+		earlySaves = bytes.Contains(script, []byte(jobCompletedWait))
 	}
 
 	// Marker first, patch second. A patched runner with no marker breaks artifact calls, because
@@ -157,6 +166,9 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 				cmd.Env = append(os.Environ(), tcache.GitHubURLFileEnv+"="+githubURLFile, tcache.DropsEnv+"="+drops)
 				if forwardOnly {
 					cmd.Env = append(cmd.Env, tcache.ForwardOnlyEnv+"=1")
+				}
+				if earlySaves {
+					cmd.Env = append(cmd.Env, tcache.EarlySavesEnv+"=1")
 				}
 				started := time.Now()
 				err := cmd.Start()
@@ -231,23 +243,26 @@ func fileExists(path string) bool {
 }
 
 // addRunnerEnv gives the runner a variable, unless it already has one of that name. The runner
-// starts after the pre-start hooks.
-func addRunnerEnv(mo *manager.ManagerOptions, key, value string) {
+// starts after the pre-start hooks. It says if the runner's variable now has this value.
+func addRunnerEnv(mo *manager.ManagerOptions, key, value string) bool {
 	switch {
 	case mo.GithubCRI != nil && mo.GithubCRI.CMDOptions != nil:
 		for _, env := range mo.GithubCRI.CMDOptions.Envs {
 			if env.Key == key {
-				return
+				return env.Value == value
 			}
 		}
 		mo.GithubCRI.CMDOptions.Envs = append(mo.GithubCRI.CMDOptions.Envs, manager.EnvironmentVariable{Key: key, Value: value})
+		return true
 	case mo.Github != nil:
 		// This manager sets the runner's variables on the agent's own process, and the runner
 		// gets them when it starts.
 		if os.Getenv(key) == "" {
 			os.Setenv(key, value)
 		}
+		return os.Getenv(key) == value
 	}
+	return false
 }
 
 // stopReason says why the cache server stopped.
