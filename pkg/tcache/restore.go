@@ -44,9 +44,9 @@ const (
 	// The cache step gives up on a download after 5 seconds with no data. A piece can take longer
 	// than that, even with more tries next to it. So the last keepBack bytes of each piece are
 	// held back, and while the next piece is not there, trickle of them go to the client every
-	// trickleEvery. That keeps the client waiting for up to a minute. When the next piece is
+	// trickleEvery. That keeps the client waiting for about four minutes. When the next piece is
 	// there in time, the bytes held back go out with it, so nothing is slower.
-	keepBack     = 64 << 10
+	keepBack     = 256 << 10
 	trickle      = 1 << 10
 	trickleEvery = time.Second
 	// windowTime is how long the pieces in flight of one download may take to arrive together.
