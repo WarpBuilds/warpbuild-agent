@@ -162,12 +162,17 @@ type progress struct {
 // sync.Pool keeps them apart for each CPU, where the others do not find them: up to two pieces
 // more for every CPU.
 func (s *server) takePiece() []byte {
+	var data []byte
 	select {
-	case data := <-s.pieces:
-		return data
+	case data = <-s.pieces:
 	default:
-		return make([]byte, pieceSize)
+		data = make([]byte, pieceSize)
 	}
+	// The fewest that waited since freeMemory last ran: those are the ones no download needed.
+	if n := int32(len(s.pieces)); n < s.unused.Load() {
+		s.unused.Store(n)
+	}
+	return data
 }
 
 // recycle keeps the memory of a full piece for the next pieces.
@@ -230,10 +235,12 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	link := v.(*storageLink)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	s.running.Add(1)
+	if s.running.Add(1) == 1 {
+		s.idleTimer.Reset(s.idleFree)
+	}
 	defer func() {
 		if s.running.Add(-1) == 0 {
-			s.idleTimer.Reset(idleFree)
+			s.idleTimer.Reset(s.idleFree)
 		}
 	}()
 

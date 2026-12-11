@@ -685,12 +685,12 @@ func smallVM(t *testing.T) {
 
 func TestPlacesFollowTheVMsMemory(t *testing.T) {
 	for memory, want := range map[uint64]int{
-		0:          16, // not known
-		1 << 30:    8,
-		4 << 30:    10,
-		7 << 30:    17,
-		16 << 30:   32,
-		64 << 30:   32,
+		0:        16, // not known
+		1 << 30:  8,
+		4 << 30:  10,
+		7 << 30:  17,
+		16 << 30: 32,
+		64 << 30: 32,
 	} {
 		if got := placesFor(memory); got != want {
 			t.Errorf("%d MiB of memory: %d places, want %d", memory>>20, got, want)
@@ -1246,6 +1246,46 @@ func TestRestoreGivesMemoryBackWhenIdle(t *testing.T) {
 		t.Fatalf("got %d bytes, want %d", n, size)
 	}
 	eventually(t, "the memory of the pieces to be given back", func() bool { return heap() < base+pieceSize })
+}
+
+// After a burst of downloads the pieces that wait to be used again are given back, also while a
+// slow download is still open.
+func TestRestoreGivesMemoryBackWhileADownloadIsOpen(t *testing.T) {
+	smallVM(t)
+	old := idleFree
+	idleFree = 100 * time.Millisecond
+	defer func() { idleFree = old }()
+	sizes := map[string]int{"slow": 12 * pieceSize}
+	for i := range 4 {
+		sizes[fmt.Sprint(i)] = 6 * pieceSize
+	}
+	storage := newPieceStorage(t, sizes)
+	s, handler := newServer(Options{CacheBackendHost: storage.URL})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// A client that stops reading: its download stays open.
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"slow","version":"v1"}`)
+	slow, err := http.Get(res["signed_download_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Body.Close()
+	io.CopyN(io.Discard, slow.Body, 2*pieceSize)
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			storage.fetch(t, srv.URL, fmt.Sprint(i))
+		}()
+	}
+	wg.Wait()
+	eventually(t, "the pieces that wait to be given back", func() bool { return len(s.pieces) == 0 })
+	if n := s.running.Load(); n != 1 {
+		t.Errorf("%d downloads are open, want the slow one", n)
+	}
 }
 
 // However a download ends, it leaves no place, slot or try taken.

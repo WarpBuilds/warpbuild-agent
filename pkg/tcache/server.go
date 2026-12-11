@@ -92,7 +92,9 @@ type server struct {
 	spare     chan struct{} // tries that run next to a slow one, see fetchPiece
 	running   atomic.Int32  // downloads that run, see share
 	pieces    chan []byte   // memory of pieces that waits to be used again, see takePiece
-	idleTimer *time.Timer   // gives memory back after the last download, see freeMemory
+	unused    atomic.Int32  // pieces that waited and no download took, see freeMemory
+	idleTimer *time.Timer   // gives memory back that downloads do not use, see freeMemory
+	idleFree  time.Duration // the idleFree this server started with
 	buffers   chan struct{} // see uploadBuffers
 	idle      chan []byte   // buffers that wait to be used again, see takeBuffer
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
@@ -194,6 +196,7 @@ func newServer(opts Options) (*server, http.Handler) {
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
 	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, places), spare: make(chan struct{}, spareTries(places)), pieces: make(chan []byte, places+spareTries(places)), drops: newDrops(opts.DropsFile)}
+	s.idleFree = idleFree
 	s.idleTimer = time.AfterFunc(idleFree, s.freeMemory)
 	s.idleTimer.Stop()
 
@@ -275,20 +278,29 @@ func spareTries(places int) int {
 	return max(1, places/8)
 }
 
-// idleFree is how long after the last download the memory of its pieces goes back to the VM.
-// Long enough that downloads that follow each other use the memory again.
+// idleFree is how long memory that no download uses waits before it goes back to the VM. Long
+// enough that downloads that follow each other use the memory again.
 var idleFree = 5 * time.Second
 
-// freeMemory gives the memory that downloads held back to the VM when none runs. Go would keep
-// it for minutes, and the pieces that wait to be used again stay until then.
+// freeMemory gives the memory that downloads do not use back to the VM. Go would keep it for
+// minutes, and the pieces that wait to be used again stay until then. When no download runs,
+// every piece that waits goes. While downloads run it comes again every idleFree, and the pieces
+// that no download took since the last time go: a burst of downloads leaves many behind, and one
+// slow download that is still open must not keep them.
 func (s *server) freeMemory() {
-	if s.running.Load() == 0 {
-		for range len(s.pieces) {
-			select {
-			case <-s.pieces:
-			default:
-			}
+	n := len(s.pieces)
+	if s.running.Load() > 0 {
+		n = min(n, int(s.unused.Load()))
+		s.idleTimer.Reset(s.idleFree)
+	}
+	for range n {
+		select {
+		case <-s.pieces:
+		default:
 		}
+	}
+	s.unused.Store(int32(len(s.pieces)))
+	if n > 0 || s.running.Load() == 0 {
 		debug.FreeOSMemory()
 	}
 }
