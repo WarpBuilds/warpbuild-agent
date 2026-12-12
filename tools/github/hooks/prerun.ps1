@@ -91,6 +91,10 @@ $toolsDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ($response -and $response.Content) {
     try {
         $data = $response.Content | ConvertFrom-Json
+        # What the backend has for the job's log, such as a label option this runner does not have.
+        foreach ($notice in @($data.notices)) {
+            if ($notice) { Write-Host $notice }
+        }
         $scripts = $data.setup_scripts
         if ($scripts -and $scripts.Count -gt 0) {
             Write-Host "`nExecuting $($scripts.Count) addon setup script(s)..."

@@ -13,13 +13,19 @@ import (
 
 var cacheCmd = &cobra.Command{
 	Use:   "cache",
-	Short: "Runs the job's Bazel remote cache",
+	Short: "Runs the job's build tool caches",
 }
+
+var cacheTools []string
 
 var cacheServeCmd = &cobra.Command{
 	Use:   "serve",
-	Short: "Serve REAPI on 127.0.0.1; mount the repo's cache disk on the first data call",
-	RunE:  runCache(buildcache.Serve),
+	Short: "Serve the tools' caches on 127.0.0.1; mount the repo's cache disk on the first data call",
+	RunE: runCache(func(ctx context.Context, opts buildcache.Options, logger log.ILogger) error {
+		opts.Tools = cacheTools
+
+		return buildcache.Serve(ctx, opts, logger)
+	}),
 }
 
 var cacheFinishCmd = &cobra.Command{
@@ -43,6 +49,9 @@ func runCache(run func(context.Context, buildcache.Options, log.ILogger) error) 
 }
 
 func init() {
+	// The job's setup script reads this flag's help to learn which tools this agentd serves.
+	cacheServeCmd.Flags().StringSliceVar(&cacheTools, "tools", []string{buildcache.ToolBazel},
+		"the build tools to serve, of "+buildcache.ToolBazel+" and "+buildcache.ToolTurbo)
 	cacheCmd.AddCommand(cacheServeCmd, cacheFinishCmd)
 	rootCmd.AddCommand(cacheCmd)
 }

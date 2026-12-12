@@ -9,6 +9,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The job's setup script, tools/addons/bazel_cache_setup_linux.sh, reads these lines of the help to learn that this
+// agentd has a cache, and which tools' caches it serves. Its own test runs it against the same lines.
+func TestCacheServeHelpIsWhatTheSetupScriptReads(t *testing.T) {
+	help := cacheServeCmd.UsageString()
+	assert.Contains(t, help, " cache serve [flags]\n")
+	assert.Contains(t, help, "\n      --tools strings   the build tools to serve, of bazel and turbo (default [bazel])\n")
+}
+
 func TestRenderTelemetryTemplateFlags(t *testing.T) {
 	dir := t.TempDir()
 	vars := filepath.Join(dir, "vars.json")

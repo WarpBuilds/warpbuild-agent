@@ -18,11 +18,27 @@ func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, er
 	return trim(ctx, root, cutoff, rand.IntN(prefixes), os.Lstat)
 }
 
+// TrimAll trims every store of the disk mounted at mount. The archives go first: they are few, and Bazel's blobs
+// can take all the time there is.
+func TrimAll(ctx context.Context, mount string, cutoff time.Time) (deleted int64, err error) {
+	deleted, err = trimKinds(ctx, filepath.Join(mount, TurboDir), archiveKinds, cutoff, rand.IntN(prefixes), os.Lstat)
+	if err != nil {
+		return deleted, err
+	}
+	n, err := Trim(ctx, filepath.Join(mount, BazelDir), cutoff)
+
+	return deleted + n, err
+}
+
 func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat func(string) (fs.FileInfo, error)) (int64, error) {
+	return trimKinds(ctx, root, bazelKinds, cutoff, start, lstat)
+}
+
+func trimKinds(ctx context.Context, root string, kinds []string, cutoff time.Time, start int, lstat func(string) (fs.FileInfo, error)) (int64, error) {
 	// As in Open, a name is opened only once lstat calls it a folder.
 	tmp := filepath.Join(root, tmpDir)
-	for _, dir := range []string{root, filepath.Join(root, acDir), filepath.Join(root, casDir), tmp} {
-		if err := folder(os.Lstat, dir, false); err != nil {
+	for _, dir := range append([]string{"", tmpDir}, kinds...) {
+		if err := folder(os.Lstat, filepath.Join(root, dir), false); err != nil {
 			return 0, failure(err)
 		}
 	}
@@ -32,7 +48,7 @@ func trim(ctx context.Context, root string, cutoff time.Time, start int, lstat f
 	}
 	var deleted int64
 	for i := range prefixes {
-		for _, kind := range []string{acDir, casDir} {
+		for _, kind := range kinds {
 			n, err := trimDir(ctx, filepath.Join(root, kind, prefix((start+i)%prefixes)), tmp, cutoff, lstat)
 			deleted += n
 			if err != nil {

@@ -21,6 +21,19 @@ type Stats struct {
 	TrimDays       int64  `json:"trim_days"`
 	Writer         bool   `json:"writer"`
 	AttachError    string `json:"attach_error,omitempty"`
+	// Tools is what each tool other than Bazel did with the cache. The counts above are Bazel's.
+	Tools ToolStats `json:"tools,omitzero"`
+}
+
+type ToolStats struct {
+	Turbo Counts `json:"turbo,omitzero"`
+}
+
+type Counts struct {
+	Hits         int64 `json:"hits"`
+	Misses       int64 `json:"misses"`
+	BytesRead    int64 `json:"bytes_read"`
+	BytesWritten int64 `json:"bytes_written"`
 }
 
 func (s Stats) idle() bool {
@@ -30,7 +43,7 @@ func (s Stats) idle() bool {
 }
 
 func (s Stats) used() bool {
-	return s.Hits != 0 || s.Misses != 0 || s.BytesRead != 0 || s.BytesWritten != 0
+	return s.Hits != 0 || s.Misses != 0 || s.BytesRead != 0 || s.BytesWritten != 0 || s.Tools != ToolStats{}
 }
 
 func readStats(path string) (Stats, error) {
@@ -103,6 +116,21 @@ func (c *counters) Hit()          { c.update(func(s *Stats) { s.Hits++ }) }
 func (c *counters) Miss()         { c.update(func(s *Stats) { s.Misses++ }) }
 func (c *counters) Read(n int64)  { c.update(func(s *Stats) { s.BytesRead += n }) }
 func (c *counters) Wrote(n int64) { c.update(func(s *Stats) { s.BytesWritten += n }) }
+
+// toolCounters counts one tool's calls in its own part of the stats.
+type toolCounters struct {
+	c    *counters
+	pick func(*Stats) *Counts
+}
+
+func (c *counters) turbo() toolCounters {
+	return toolCounters{c: c, pick: func(s *Stats) *Counts { return &s.Tools.Turbo }}
+}
+
+func (t toolCounters) Hit()          { t.c.update(func(s *Stats) { t.pick(s).Hits++ }) }
+func (t toolCounters) Miss()         { t.c.update(func(s *Stats) { t.pick(s).Misses++ }) }
+func (t toolCounters) Read(n int64)  { t.c.update(func(s *Stats) { t.pick(s).BytesRead += n }) }
+func (t toolCounters) Wrote(n int64) { t.c.update(func(s *Stats) { t.pick(s).BytesWritten += n }) }
 
 func (c *counters) attaching() {
 	c.update(func(s *Stats) { s.AttachError = unfinished })

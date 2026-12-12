@@ -15,29 +15,51 @@ type gate struct {
 	ctx    context.Context
 	disk   cacheDisk
 	stats  *counters
-	root   string
+	dir    string
 	report func(Stats) error
-	open   func(root string, failed func(error)) (*store.Store, error)
+	open   func(dir string, failed func(error)) (*store.Caches, error)
 	log    log.ILogger
 
-	once sync.Once
-	done chan struct{}
-	st   *store.Store
-	err  error
+	once   sync.Once
+	done   chan struct{}
+	caches *store.Caches
+	err    error
 }
 
-func newGate(ctx context.Context, disk cacheDisk, stats *counters, root string, report func(Stats) error, logger log.ILogger) *gate {
-	return &gate{ctx: ctx, disk: disk, stats: stats, root: root, report: report, open: store.Open, log: logger, done: make(chan struct{})}
+func newGate(ctx context.Context, disk cacheDisk, stats *counters, dir string, report func(Stats) error, logger log.ILogger) *gate {
+	return &gate{ctx: ctx, disk: disk, stats: stats, dir: dir, report: report, open: store.OpenAll, log: logger, done: make(chan struct{})}
 }
 
-func (g *gate) Store(ctx context.Context) (*store.Store, error) {
+// The first call of any tool attaches the disk, and every tool's calls wait for that one attach.
+func (g *gate) all(ctx context.Context) (*store.Caches, error) {
 	g.once.Do(func() { go g.attach() })
 	select {
 	case <-g.done:
-		return g.st, g.err
+		return g.caches, g.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (g *gate) Store(ctx context.Context) (*store.Store, error) {
+	caches, err := g.all(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return caches.Bazel, nil
+}
+
+func (g *gate) Archives(ctx context.Context) (*store.Archives, error) {
+	caches, err := g.all(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if caches.Turbo == nil {
+		return nil, store.ErrNoSpace
+	}
+
+	return caches.Turbo, nil
 }
 
 func (g *gate) wait(timeout time.Duration) {
@@ -48,8 +70,8 @@ func (g *gate) wait(timeout time.Duration) {
 	}
 }
 
-func (g *gate) settle(st *store.Store, err error) {
-	g.st, g.err = st, err
+func (g *gate) settle(caches *store.Caches, err error) {
+	g.caches, g.err = caches, err
 	close(g.done)
 }
 
@@ -64,9 +86,9 @@ func (g *gate) attach() {
 	if err == nil && !mounted {
 		err = g.mount()
 	}
-	var st *store.Store
+	var caches *store.Caches
 	if err == nil {
-		st, err = g.openStore()
+		caches, err = g.openStores()
 	}
 	switch {
 	case err != nil:
@@ -82,7 +104,7 @@ func (g *gate) attach() {
 		g.stats.attached(took, nil)
 	}
 	g.flush()
-	g.settle(st, err)
+	g.settle(caches, err)
 	if err == nil {
 		return
 	}
@@ -92,12 +114,12 @@ func (g *gate) attach() {
 	}
 }
 
-// It is only a cache: a disk whose content keeps the store from opening, such as folders an earlier job replaced with
+// It is only a cache: a disk whose content keeps a store from opening, such as folders an earlier job replaced with
 // links, is made again, empty. A disk that fails is left as it is: its saved layers may only be late.
-func (g *gate) openStore() (*store.Store, error) {
-	st, err := g.open(g.root, g.lost)
+func (g *gate) openStores() (*store.Caches, error) {
+	caches, err := g.open(g.dir, g.lost)
 	if err == nil || errors.Is(err, store.ErrDiskFailed) {
-		return st, err
+		return caches, err
 	}
 	g.log.Warnf("%v; making the cache disk again, empty", err)
 	// As in Mount, a format cut short by the job ending would leave a half-made file system behind.
@@ -109,7 +131,7 @@ func (g *gate) openStore() (*store.Store, error) {
 		return nil, err
 	}
 
-	return g.open(g.root, g.lost)
+	return g.open(g.dir, g.lost)
 }
 
 func (g *gate) lost(err error) {
