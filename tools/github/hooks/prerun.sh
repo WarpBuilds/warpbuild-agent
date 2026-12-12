@@ -41,7 +41,8 @@ cat <<EOF > warpbuild_body.json
   "repo_head_ref": "$GITHUB_HEAD_REF",
   "repo_ref": "$GITHUB_REF",
   "repo_ref_type": "$GITHUB_REF_TYPE",
-  "repository_id": "$GITHUB_REPOSITORY_ID"
+  "repository_id": "$GITHUB_REPOSITORY_ID",
+  "build_cache_tools": ["bazel", "turbo"]
 }
 EOF
 
@@ -90,6 +91,9 @@ rm warpbuild_body.json
 TOOLS_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
 if [ -f warpbuild_response ]; then
+  # What the backend has for the job's log, such as a label option this runner does not have.
+  jq -r '.notices // [] | .[]' warpbuild_response 2>/dev/null || true
+
   script_count=$(jq -r '.setup_scripts | length // empty' warpbuild_response 2>/dev/null || echo "0")
   [ -z "$script_count" ] && script_count=0
 

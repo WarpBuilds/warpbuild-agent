@@ -45,7 +45,7 @@ func (gt *gateTest) restart(t *testing.T) {
 		t.Fatal(err)
 	}
 	gt.stats = stats
-	gt.gate = newGate(t.Context(), gt.disk, stats, filepath.Join(gt.disk.dir, storeDir), gt.reports.send, gt.logs)
+	gt.gate = newGate(t.Context(), gt.disk, stats, gt.disk.dir, gt.reports.send, gt.logs)
 }
 
 func TestAttachOnce(t *testing.T) {
@@ -278,6 +278,7 @@ func TestIdle(t *testing.T) {
 		{AttachError: "timeout"}:       false,
 		{Attached: true}:               false,
 		{Misses: 1, EntriesTrimmed: 2}: false,
+		{Tools: ToolStats{Turbo: Counts{Misses: 1}}}: false,
 	} {
 		if got := s.idle(); got != want {
 			t.Errorf("%+v idle = %v", s, got)
@@ -294,6 +295,10 @@ func TestUsed(t *testing.T) {
 		{Misses: 1}:              true,
 		{BytesRead: 1}:           true,
 		{BytesWritten: 1}:        true,
+		{Tools: ToolStats{Turbo: Counts{Hits: 1}}}:         true,
+		{Tools: ToolStats{Turbo: Counts{Misses: 1}}}:       true,
+		{Tools: ToolStats{Turbo: Counts{BytesRead: 1}}}:    true,
+		{Tools: ToolStats{Turbo: Counts{BytesWritten: 1}}}: true,
 	} {
 		if got := s.used(); got != want {
 			t.Errorf("%+v used = %v", s, got)
@@ -337,7 +342,7 @@ func plantedDisk(t *testing.T, disk *fakeDisk) (outside string) {
 	if err := os.WriteFile(outside, []byte("the job's"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Dir(filepath.Dir(outside)), filepath.Join(disk.dir, storeDir)); err != nil {
+	if err := os.Symlink(filepath.Dir(filepath.Dir(outside)), filepath.Join(disk.dir, store.BazelDir)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -357,7 +362,7 @@ func TestAttachMakesADiskAgainWhenTheStoreCannotOpen(t *testing.T) {
 	if !exists(t, outside) {
 		t.Fatal("the attach removed a file that is not on the cache disk")
 	}
-	if info, err := os.Lstat(filepath.Join(disk.dir, storeDir)); err != nil || !info.IsDir() {
+	if info, err := os.Lstat(filepath.Join(disk.dir, store.BazelDir)); err != nil || !info.IsDir() {
 		t.Fatalf("the store folder after the attach: %v, %v", info, err)
 	}
 	if mounts, _ := disk.count(); mounts != 2 || disk.renews != 1 {
@@ -394,11 +399,35 @@ func TestAnAttachThatCannotMakeTheDiskAgainFails(t *testing.T) {
 	}
 }
 
+// A disk filled to its last block before it had the archives' folders is not made again for want of them.
+func TestAnAttachServesBazelFromADiskWithNoRoomForTheArchives(t *testing.T) {
+	disk := &fakeDisk{}
+	gt := newGateTest(t, disk)
+	gt.gate.open = func(dir string, failed func(error)) (*store.Caches, error) {
+		st, err := store.Open(filepath.Join(dir, store.BazelDir), failed)
+
+		return &store.Caches{Bazel: st}, err
+	}
+
+	if st, err := gt.gate.Store(t.Context()); err != nil || st == nil {
+		t.Fatalf("Store = %v, %v", st, err)
+	}
+	if _, err := gt.gate.Archives(t.Context()); !errors.Is(err, store.ErrNoSpace) {
+		t.Fatalf("Archives = %v", err)
+	}
+	if mounts, _ := disk.count(); mounts != 1 || disk.renews != 0 {
+		t.Fatalf("%d mounts and %d renews", mounts, disk.renews)
+	}
+	if s, err := readStats(gt.statsPath); err != nil || !s.Attached || s.AttachError != "" {
+		t.Fatalf("stats = %+v, %v", s, err)
+	}
+}
+
 func TestAnAttachLeavesADiskThatFailsAsItIs(t *testing.T) {
 	disk := &fakeDisk{}
 	gt := newGateTest(t, disk)
 	late := fmt.Errorf("%w: %w", store.ErrDiskFailed, &fs.PathError{Op: "lstat", Path: "/mnt/warpbuild-cache/bazel", Err: syscall.EIO})
-	gt.gate.open = func(string, func(error)) (*store.Store, error) { return nil, late }
+	gt.gate.open = func(string, func(error)) (*store.Caches, error) { return nil, late }
 
 	_, err := gt.gate.Store(t.Context())
 

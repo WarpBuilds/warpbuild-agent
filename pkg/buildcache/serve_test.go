@@ -21,15 +21,22 @@ import (
 )
 
 type served struct {
-	opts    Options
-	port    string
-	reports chan Stats
-	cancel  context.CancelFunc
-	done    chan error
-	logs    *logs
+	opts      Options
+	port      string
+	turboPort string
+	reports   chan Stats
+	cancel    context.CancelFunc
+	done      chan error
+	logs      *logs
 }
 
 func startServe(t *testing.T, opts Options) *served {
+	t.Helper()
+
+	return startServeOn(t, opts, dirDisk{dir: opts.MountDir})
+}
+
+func startServeOn(t *testing.T, opts Options, disk cacheDisk) *served {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	s := &served{opts: opts, reports: make(chan Stats, 8), cancel: cancel, done: make(chan error, 1), logs: &logs{}}
@@ -37,16 +44,22 @@ func startServe(t *testing.T, opts Options) *served {
 		s.reports <- st
 		return nil
 	}
-	srv, err := start(ctx, opts, dirDisk{dir: opts.MountDir}, report, s.logs)
+	srv, err := start(ctx, opts, disk, report, s.logs)
 	if err != nil {
 		cancel()
 		t.Fatalf("start = %v\n%s", err, s.logs)
 	}
-	s.port = strconv.Itoa(srv.ln.Addr().(*net.TCPAddr).Port)
 	go func() { s.done <- srv.run(ctx) }()
 	t.Cleanup(func() { s.stop(t) })
-	if b, err := os.ReadFile(filepath.Join(opts.RunDir, portFile)); err != nil || string(b) != s.port+"\n" {
-		t.Fatalf("port file = %q, %v; Serve listens on %s", b, err, s.port)
+	for _, f := range srv.fronts {
+		port, file := &s.port, portFile
+		if f.name == "Turborepo" {
+			port, file = &s.turboPort, turboPortFile
+		}
+		*port = strconv.Itoa(f.ln.Addr().(*net.TCPAddr).Port)
+		if b, err := os.ReadFile(filepath.Join(opts.RunDir, file)); err != nil || string(b) != *port+"\n" {
+			t.Fatalf("%s = %q, %v; the %s cache listens on %s", file, b, err, f.name, *port)
+		}
 	}
 
 	return s

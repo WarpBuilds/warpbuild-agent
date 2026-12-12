@@ -38,11 +38,11 @@ type finishTest struct {
 
 func newFinishTest(t *testing.T, writer bool, stats Stats) *finishTest {
 	t.Helper()
-	ft := &finishTest{opts: plainOptions(t), trim: store.Trim, reports: &reports{}, aged: map[int][]string{}}
+	ft := &finishTest{opts: plainOptions(t), trim: store.TrimAll, reports: &reports{}, aged: map[int][]string{}}
 	ft.opts.Writer = writer
 	ft.disk = &fakeDisk{dir: ft.opts.MountDir, mounted: true, full: 0.5}
 
-	st, err := store.Open(filepath.Join(ft.opts.MountDir, storeDir), nil)
+	st, err := store.Open(filepath.Join(ft.opts.MountDir, store.BazelDir), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +52,8 @@ func newFinishTest(t *testing.T, writer bool, stats Stats) *finishTest {
 			t.Fatal(err)
 		}
 		h := digest.Of(data).HashString()
-		p := filepath.Join(ft.opts.MountDir, storeDir, "cas", h[:2], h)
-		when := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+		p := filepath.Join(ft.opts.MountDir, store.BazelDir, "cas", h[:2], h)
+		when := ft.agedBy(days)
 		if err := os.Chtimes(p, when, when); err != nil {
 			t.Fatal(err)
 		}
@@ -71,6 +71,10 @@ func newFinishTest(t *testing.T, writer bool, stats Stats) *finishTest {
 	}
 
 	return ft
+}
+
+func (ft *finishTest) agedBy(days int) time.Time {
+	return time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 }
 
 func (ft *finishTest) finish(ctx context.Context) error {
