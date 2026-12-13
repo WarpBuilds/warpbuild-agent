@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +19,9 @@ import (
 
 const (
 	artifacts = "/v8/artifacts"
+
+	loopback  = "127.0.0.1"
+	localhost = "localhost"
 
 	headerDuration  = "x-artifact-duration"
 	headerTag       = "x-artifact-tag"
@@ -73,7 +78,22 @@ func (s *Server) HTTP() *http.Server {
 	mux.HandleFunc("PUT "+artifacts+"/{key}", s.put)
 	mux.HandleFunc("OPTIONS "+artifacts+"/{key}", preflight)
 
-	return &http.Server{Handler: mux, ReadHeaderTimeout: headerTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes}
+	return &http.Server{Handler: local(mux), ReadHeaderTimeout: headerTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes}
+}
+
+// A web page that points its own name at 127.0.0.1 reaches the port, but its requests name its own site.
+func local(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if host != loopback && !strings.EqualFold(host, localhost) {
+			refuse(w, http.StatusForbidden, "forbidden", "only requests to "+loopback+" or "+localhost+" are served")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func reply(w http.ResponseWriter, code int, body any) {

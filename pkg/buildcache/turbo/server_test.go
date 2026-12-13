@@ -99,6 +99,9 @@ func (h *harness) do(method, path string, body io.Reader, headers map[string]str
 	for name, value := range headers {
 		req.Header.Set(name, value)
 	}
+	if host, ok := headers["Host"]; ok {
+		req.Host = host
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		h.t.Fatalf("%s %s: %v", method, path, err)
@@ -278,6 +281,34 @@ func TestWhatIsNotAnUploadOfTurboreposIsRefused(t *testing.T) {
 		t.Fatalf("tmp/ keeps %d files", n)
 	}
 	h.wantStats("hits=0 misses=2 read=0 wrote=0")
+}
+
+func TestOnlyCallsThatNameTheLoopbackAreServed(t *testing.T) {
+	h := newHarness(t, false, nil)
+	if got := h.put(taskKey, []byte("outputs"), nil); got.status != http.StatusAccepted {
+		t.Fatalf("PUT = %d %s", got.status, got.body)
+	}
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(h.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"rebound.example:" + port, "127.0.0.1.nip.io:" + port, "localhost.example"} {
+		named := map[string]string{"Host": host}
+		if got := h.do(http.MethodPut, artifacts+"/"+taskKey, strings.NewReader("planted"), named); got.status != http.StatusForbidden || !strings.Contains(got.body, `"code":"forbidden"`) {
+			t.Fatalf("PUT naming %q = %d %s", host, got.status, got.body)
+		}
+		for _, path := range []string{artifacts + "/" + taskKey, artifacts + "/status"} {
+			if got := h.do(http.MethodGet, path, nil, named); got.status != http.StatusForbidden {
+				t.Fatalf("GET %s naming %q = %d %s", path, host, got.status, got.body)
+			}
+		}
+	}
+	for _, host := range []string{loopback + ":" + port, "LocalHost:" + port, loopback} {
+		if got := h.do(http.MethodGet, artifacts+"/"+taskKey, nil, map[string]string{"Host": host}); got.status != http.StatusOK || got.body != "outputs" {
+			t.Fatalf("GET naming %q = %d %q", host, got.status, got.body)
+		}
+	}
+	h.wantStats("hits=3 misses=0 read=21 wrote=7")
 }
 
 // A Turborepo before 2.2 states no Content-Length: it sends an upload in chunks.
@@ -500,7 +531,7 @@ func talk(t *testing.T, h *harness, request string) string {
 
 func TestAnUploadThatStopsBeforeItsEndIsNotStored(t *testing.T) {
 	h := newHarness(t, false, nil)
-	head := "PUT " + artifacts + "/" + taskKey + " HTTP/1.1\r\nHost: cache\r\n"
+	head := "PUT " + artifacts + "/" + taskKey + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
 	for name, request := range map[string]string{
 		"fewer bytes than it stated":  head + "Content-Length: 1000\r\n\r\n" + strings.Repeat("x", 10),
 		"chunks without the last one": head + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
@@ -691,7 +722,7 @@ func TestAnUploadTheClientGivesUpLeavesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := "PUT " + artifacts + "/" + taskKey + " HTTP/1.1\r\nHost: cache\r\nContent-Length: 1000000\r\n\r\n" + strings.Repeat("x", 1000)
+	request := "PUT " + artifacts + "/" + taskKey + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\n" + strings.Repeat("x", 1000)
 	if _, err := conn.Write([]byte(request)); err != nil {
 		t.Fatal(err)
 	}

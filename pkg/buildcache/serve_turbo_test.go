@@ -166,7 +166,7 @@ func TestServeStopsWithTurboreposCallsUnderWay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upload.Close()
-	if _, err := upload.Write([]byte("PUT " + turboTask + " HTTP/1.1\r\nHost: cache\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")); err != nil {
+	if _, err := upload.Write([]byte("PUT " + turboTask + " HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
