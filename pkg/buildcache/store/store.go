@@ -28,6 +28,10 @@ var (
 )
 
 const (
+	// BazelDir and TurboDir are the stores' folders on a cache disk.
+	BazelDir = "bazel"
+	TurboDir = "turbo"
+
 	acDir  = "ac"
 	casDir = "cas"
 
@@ -50,14 +54,35 @@ const (
 	touchAge = time.Hour
 )
 
-type Store struct {
-	root     string
-	lstat    func(string) (fs.FileInfo, error)
-	readFile func(string) ([]byte, error)
-	failed   func(error)
-
-	lost atomic.Bool
+// health is one cache disk's: the stores on it share it, so once one of them sees the disk fail, all have lost it.
+type health struct {
+	failed func(error)
+	lost   atomic.Bool
 }
+
+// base is a store's folder on the disk: its uploads in tmp, and its entries in 256 prefix folders under each of its
+// kinds.
+type base struct {
+	*health
+	root  string
+	lstat func(string) (fs.FileInfo, error)
+}
+
+type Store struct {
+	base
+	readFile func(string) ([]byte, error)
+}
+
+// Caches are the stores on one cache disk. Turbo is nil on a disk with no room for its folders.
+type Caches struct {
+	Bazel *Store
+	Turbo *Archives
+}
+
+// A test's stand-in for a disk with no room for a folder.
+var mkdirAll = os.MkdirAll
+
+var bazelKinds = []string{acDir, casDir}
 
 // An earlier job of the repository had root in its VM, so the disk can hold anything under the store's names: a link,
 // a pipe, a device. Nothing is opened, read or removed through a name before lstat calls it a folder or a file, and
@@ -66,16 +91,40 @@ func Open(root string, failed func(error)) (*Store, error) {
 	return openWith(root, failed, os.Lstat)
 }
 
+// OpenAll opens every store of the disk mounted at mount, making the ones it does not have yet.
+func OpenAll(mount string, failed func(error)) (*Caches, error) {
+	disk := &health{failed: failed}
+	bazel, err := openStore(filepath.Join(mount, BazelDir), disk, os.Lstat)
+	if err != nil {
+		return nil, err
+	}
+	turbo, err := openArchives(filepath.Join(mount, TurboDir), disk, os.Lstat)
+	switch {
+	// A disk that filled up before it had Turborepo's folders has no room to make them. That is no reason to make the
+	// disk again: Bazel's store is served, and Turborepo's is off until a job that saves has trimmed the disk.
+	case errors.Is(err, syscall.ENOSPC):
+		return &Caches{Bazel: bazel}, nil
+	case err != nil:
+		return nil, err
+	}
+
+	return &Caches{Bazel: bazel, Turbo: turbo}, nil
+}
+
 func openWith(root string, failed func(error), lstat func(string) (fs.FileInfo, error)) (*Store, error) {
-	if err := prepare(root, lstat); err != nil {
+	return openStore(root, &health{failed: failed}, lstat)
+}
+
+func openStore(root string, disk *health, lstat func(string) (fs.FileInfo, error)) (*Store, error) {
+	if err := prepare(root, bazelKinds, lstat); err != nil {
 		return nil, failure(err)
 	}
 
-	return &Store{root: root, lstat: lstat, readFile: os.ReadFile, failed: failed}, nil
+	return &Store{base: base{health: disk, root: root, lstat: lstat}, readFile: os.ReadFile}, nil
 }
 
-func prepare(root string, lstat func(string) (fs.FileInfo, error)) error {
-	for _, dir := range []string{"", acDir, casDir, tmpDir} {
+func prepare(root string, kinds []string, lstat func(string) (fs.FileInfo, error)) error {
+	for _, dir := range append([]string{"", tmpDir}, kinds...) {
 		if err := folder(lstat, filepath.Join(root, dir), true); err != nil {
 			return err
 		}
@@ -83,7 +132,7 @@ func prepare(root string, lstat func(string) (fs.FileInfo, error)) error {
 	if err := sweep(filepath.Join(root, tmpDir), lstat); err != nil {
 		return err
 	}
-	for _, kind := range []string{acDir, casDir} {
+	for _, kind := range kinds {
 		for i := range prefixes {
 			if err := folder(lstat, filepath.Join(root, kind, prefix(i)), false); err != nil {
 				return err
@@ -100,7 +149,7 @@ func folder(lstat func(string) (fs.FileInfo, error), path string, create bool) e
 	info, err := lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && create:
-		return os.MkdirAll(path, 0o755)
+		return mkdirAll(path, 0o755)
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	case err != nil:
@@ -162,7 +211,7 @@ func failure(err error) error {
 	return err
 }
 
-func (s *Store) Fail(err error) error {
+func (s *health) Fail(err error) error {
 	err = failure(err)
 	if errors.Is(err, ErrDiskFailed) && s.lost.CompareAndSwap(false, true) && s.failed != nil {
 		s.failed(err)
@@ -171,7 +220,7 @@ func (s *Store) Fail(err error) error {
 	return err
 }
 
-func (s *Store) Failed() bool { return s.lost.Load() }
+func (s *health) Failed() bool { return s.lost.Load() }
 
 func (s *Store) path(kind string, d digest.Digest) string {
 	h := d.HashString()
@@ -179,7 +228,7 @@ func (s *Store) path(kind string, d digest.Digest) string {
 	return filepath.Join(s.root, kind, h[:2], h)
 }
 
-func (s *Store) touch(path string, info fs.FileInfo) {
+func (s *base) touch(path string, info fs.FileInfo) {
 	now := time.Now()
 	if now.Sub(info.ModTime()) >= touchAge {
 		_ = s.Fail(os.Chtimes(path, now, now))
@@ -204,7 +253,7 @@ func (s *Store) Touch(ds ...digest.Digest) {
 func (s *Store) TouchAction(d digest.Digest) { s.touchEntry(acDir, d) }
 
 // It is only a cache: whatever else an earlier job left under an entry's name is removed.
-func (s *Store) entry(path string) (fs.FileInfo, error) {
+func (s *base) entry(path string) (fs.FileInfo, error) {
 	info, err := s.lstat(path)
 	if err = s.Fail(err); errors.Is(err, ErrDiskFailed) {
 		return nil, err
@@ -220,7 +269,7 @@ func (s *Store) entry(path string) (fs.FileInfo, error) {
 	return info, nil
 }
 
-func (s *Store) discard(path string, info fs.FileInfo) {
+func (s *base) discard(path string, info fs.FileInfo) {
 	if info.IsDir() {
 		_ = s.Fail(moveAside(path, filepath.Join(s.root, tmpDir)))
 		return
@@ -322,8 +371,7 @@ func (s *Store) Open(d digest.Digest) (ReadAtCloser, error) {
 
 func (s *Store) Remove(d digest.Digest) { _ = s.Fail(os.Remove(s.path(casDir, d))) }
 
-func (s *Store) place(tmp, kind string, d digest.Digest) error {
-	dst := s.path(kind, d)
+func (s *base) place(tmp, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return s.Fail(err)
 	}
@@ -353,7 +401,7 @@ func (s *Store) writeFile(kind string, d digest.Digest, b []byte) (err error) {
 		return s.Fail(err)
 	}
 
-	return s.place(f.Name(), kind, d)
+	return s.place(f.Name(), s.path(kind, d))
 }
 
 func (s *Store) Put(d digest.Digest, data []byte) (stored bool, err error) {
@@ -414,7 +462,7 @@ func (w *Writer) Commit() error {
 	if err := w.f.Close(); err != nil {
 		return w.s.Fail(err)
 	}
-	if err := w.s.place(w.f.Name(), casDir, w.d); err != nil {
+	if err := w.s.place(w.f.Name(), w.s.path(casDir, w.d)); err != nil {
 		return err
 	}
 	w.done = true

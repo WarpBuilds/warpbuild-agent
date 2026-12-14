@@ -2,6 +2,8 @@
 set -uo pipefail
 
 write="${WARPBUILD_BAZEL_CACHE_WRITE:-false}"
+# The tools whose caches the job's labels asked for. A backend from before there was a second one names none.
+tools="${WARPBUILD_BUILD_CACHE_TOOLS:-bazel}"
 root="${WARPBUILD_BAZEL_CACHE_ROOT:-}"
 sudo_cmd="${WARPBUILD_BAZEL_CACHE_SUDO-sudo}"
 agentd="${WARPBUILD_BAZEL_CACHE_AGENTD:-/usr/local/bin/warpbuild-agentd}"
@@ -12,17 +14,35 @@ skip_reason="${WARPBUILD_BAZEL_CACHE_SKIP:-}"
 unit=warpbuild-bazel-cache.service
 unit_file="$root/run/systemd/system/$unit"
 port_file="$root/run/warpbuild-bazel-cache/port"
+turbo_port_file="$root/run/warpbuild-bazel-cache/turbo-port"
 rc="$root/etc/bazel.bazelrc"
 begin="# BEGIN warpbuild bazel cache"
 end="# END warpbuild bazel cache"
 started=""
 work=""
 
-log() { echo "[bazel-cache] $*"; }
+wants() {
+  case ",$tools," in *",$1,"*) return 0 ;; esac
+  return 1
+}
 
-# A block left from before points Bazel at a server that is not running, so a skip takes it out.
+# say <tool> <text> is a line of the job's log about one tool's cache.
+say() {
+  case "$1" in
+  turbo) echo "[turbo-cache] Turborepo remote cache $2" ;;
+  *) echo "[bazel-cache] Bazel remote cache $2" ;;
+  esac
+}
+
 skip() {
-  log "Bazel remote cache not configured: $*"
+  for tool in bazel turbo; do
+    if wants "$tool"; then say "$tool" "not configured: $*"; fi
+  done
+  leave
+}
+
+# A block left from before points Bazel at a server that is not running, so leaving without a server takes it out.
+leave() {
   if [ -n "$started" ]; then
     $sudo_cmd "$systemctl_cmd" stop "$unit" >/dev/null 2>&1
   fi
@@ -51,17 +71,33 @@ case "$help" in
 *) skip "$agentd has no cache command" ;;
 esac
 
-# systemctl start returns once cache serve listens and has written the port file and the bazelrc block.
+# An agentd whose cache serve takes no --tools serves Bazel's cache and no other.
+serve=""
+flags=""
+for tool in bazel turbo; do
+  wants "$tool" || continue
+  if [ "$tool" = bazel ] || printf '%s\n' "$help" | grep -e '--tools' | grep -qw -e "$tool"; then
+    serve="${serve:+$serve,}$tool"
+  else
+    say "$tool" "not configured: $agentd does not serve it"
+  fi
+done
+[ -n "$serve" ] || leave
+case "$help" in
+*--tools*) flags=" --tools $serve" ;;
+esac
+
+# systemctl start returns once cache serve listens and has written its port files and the bazelrc block.
 cat >"$work/unit" <<EOF
 [Unit]
-Description=WarpBuild Bazel remote cache
+Description=WarpBuild build caches
 Wants=network-online.target
 After=network-online.target mnt-warpbuild\\x2dcache.mount
 
 [Service]
 Type=notify
 Environment=WARPBUILD_BAZEL_CACHE_WRITE=$write
-ExecStart=$agentd cache serve
+ExecStart=$agentd cache serve$flags
 ExecStop=$agentd cache finish
 Restart=on-failure
 TimeoutStartSec=$wait_seconds
@@ -73,10 +109,36 @@ $sudo_cmd install -m 0644 "$work/unit" "$unit_file" || skip "cannot install $uni
 $sudo_cmd "$systemctl_cmd" daemon-reload || skip "systemctl daemon-reload failed"
 # fstrim would trim the whole cache disk, and the save would store every block it trims.
 if ! out="$($sudo_cmd "$systemctl_cmd" mask --runtime --now fstrim.timer fstrim.service 2>&1)"; then
-  log "WARNING: could not stop fstrim, which would trim the cache disk slowly: $(printf '%s' "$out" | tr '\n' ' ')"
+  echo "[build-cache] WARNING: could not stop fstrim, which would trim the cache disk slowly: $(printf '%s' "$out" | tr '\n' ' ')"
 fi
 started=1
 $sudo_cmd "$systemctl_cmd" start "$unit" || skip "$unit did not become ready"
 
-log "Bazel remote cache configured at 127.0.0.1:$(cat "$port_file") for Bazel 6.3 or later; $mode"
+told=""
+case ",$serve," in
+*,bazel,*)
+  say bazel "configured at 127.0.0.1:$(cat "$port_file") for Bazel 6.3 or later; $mode"
+  told=1
+  ;;
+esac
+# What a job-started hook adds to GITHUB_ENV replaces the workflow's and the job's env for the job's steps, so the
+# label wins over a remote cache they name. A step's own env still wins over it.
+case ",$serve," in
+*,turbo,*)
+  port="$(cat "$turbo_port_file" 2>/dev/null)"
+  case "$port" in
+  "" | *[!0-9]*) say turbo "not configured: cache serve named no port" ;;
+  *)
+    if [ -n "${GITHUB_ENV:-}" ] && printf 'TURBO_API=http://127.0.0.1:%s\nTURBO_TOKEN=warpbuild\nTURBO_TEAM=warpbuild\n' "$port" >>"$GITHUB_ENV"; then
+      say turbo "configured at 127.0.0.1:$port; $mode"
+      told=1
+    else
+      say turbo "not configured: the job's environment file cannot be written"
+    fi
+    ;;
+  esac
+  ;;
+esac
+# A server that no tool of the job was told of serves nobody.
+[ -n "$told" ] || leave
 exit 0

@@ -16,7 +16,7 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 )
 
-type trimFunc func(ctx context.Context, root string, cutoff time.Time) (deleted int64, err error)
+type trimFunc func(ctx context.Context, mount string, cutoff time.Time) (deleted int64, err error)
 
 var errTrimStuck = errors.New("the trim did not stop at its deadline")
 
@@ -30,7 +30,7 @@ type finisher struct {
 
 func Finish(ctx context.Context, opts Options, logger log.ILogger) error {
 	servePID, _ := strconv.Atoi(os.Getenv("MAINPID"))
-	f := finisher{opts: opts, disk: opts.disk(logger), trim: store.Trim, report: opts.report, log: logger}
+	f := finisher{opts: opts, disk: opts.disk(logger), trim: store.TrimAll, report: opts.report, log: logger}
 
 	return f.finish(ctx, servePID, os.Getenv("SERVICE_RESULT"))
 }
@@ -59,8 +59,7 @@ func (f finisher) finish(stop context.Context, servePID int, serveResult string)
 		f.log.Warnf("read the stats: %v", err)
 	}
 	stats.Writer = f.opts.Writer
-	root := filepath.Join(f.opts.MountDir, storeDir)
-	trim := f.trimmable(stats, root)
+	trim := f.trimmable(stats)
 	if trim {
 		full, err := f.disk.Usage()
 		if err != nil {
@@ -71,7 +70,7 @@ func (f finisher) finish(stop context.Context, servePID int, serveResult string)
 	sent := f.send(stats)
 	if trim {
 		trimCtx, cancelTrim := context.WithDeadline(stop, deadline.Add(-afterTrim))
-		n, err := f.trimUnused(trimCtx, root, stats.TrimDays)
+		n, err := f.trimUnused(trimCtx, stats.TrimDays)
 		cancelTrim()
 		stats.EntriesTrimmed += n
 		if errors.Is(err, store.ErrDiskFailed) {
@@ -91,8 +90,9 @@ func (f finisher) finish(stop context.Context, servePID int, serveResult string)
 	return f.disk.Unmount(unmountCtx)
 }
 
-func (f finisher) trimmable(s Stats, root string) bool {
-	if info, err := os.Lstat(root); err != nil || !info.IsDir() || !s.Writer {
+// Every attach leaves Bazel's folder on the disk, whichever tool the job ran.
+func (f finisher) trimmable(s Stats) bool {
+	if info, err := os.Lstat(filepath.Join(f.opts.MountDir, store.BazelDir)); err != nil || !info.IsDir() || !s.Writer {
 		return false
 	}
 	if s.AttachError != "" {
@@ -127,10 +127,10 @@ type trimmed struct {
 
 // The trim looks at its deadline between entries. One step that hangs must not keep finish from returning: sandboxd
 // kills a guest that is slow to power off, and a killed VM saves no disk.
-func (f finisher) trimWithin(ctx context.Context, root string, cutoff time.Time) (int64, error) {
+func (f finisher) trimWithin(ctx context.Context, cutoff time.Time) (int64, error) {
 	done := make(chan trimmed, 1)
 	go func() {
-		n, err := f.trim(ctx, root, cutoff)
+		n, err := f.trim(ctx, f.opts.MountDir, cutoff)
 		done <- trimmed{n, err}
 	}()
 	select {
@@ -146,9 +146,9 @@ func (f finisher) trimWithin(ctx context.Context, root string, cutoff time.Time)
 	}
 }
 
-func (f finisher) trimUnused(ctx context.Context, root string, days int64) (int64, error) {
+func (f finisher) trimUnused(ctx context.Context, days int64) (int64, error) {
 	started := time.Now()
-	n, err := f.trimWithin(ctx, root, started.Add(-time.Duration(days)*24*time.Hour))
+	n, err := f.trimWithin(ctx, started.Add(-time.Duration(days)*24*time.Hour))
 	took := time.Since(started).Round(time.Millisecond)
 	switch {
 	case errors.Is(err, store.ErrDiskFailed):
