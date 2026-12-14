@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -319,6 +320,16 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			return errors.New("transparent cache settings not configured")
 		}
 		transparentCache.ApplyDefaults()
+		var listener net.Listener
+		if os.Getenv(tcache.ListenerEnv) != "" {
+			file := os.NewFile(3, "transparent cache port")
+			var err error
+			if listener, err = net.FileListener(file); err != nil {
+				log.Logger().Errorf("transparent cache: the port's socket from the agent cannot be used: %v", err)
+				return err
+			}
+			_ = file.Close()
+		}
 
 		if err := tcache.Start(ctx, tcache.Options{
 			Port:             transparentCache.Port,
@@ -331,6 +342,7 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 			GitHubURLFile:         os.Getenv(tcache.GitHubURLFileEnv),
 			DropsFile:             os.Getenv(tcache.DropsEnv),
 			EarlySaves:            os.Getenv(tcache.EarlySavesEnv) != "",
+			Listener:              listener,
 		}); err != nil {
 			log.Logger().Errorf("failed to start transparent cache: %v", err)
 			return err

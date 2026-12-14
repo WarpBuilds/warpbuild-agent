@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -155,6 +157,20 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 	if exe, err := os.Executable(); err != nil {
 		log.Logger().Errorf("transparent cache: failed to start the cache server: %v", err)
 	} else {
+		// The agent opens the server's port once and hands the socket to every server it starts.
+		// While a server is down the port stays open, and a call waits there for the next server.
+		// See tcache.ListenerEnv. With no socket, as when the port is taken or on Windows, the
+		// server opens the port itself, and a call is refused while it is down.
+		var socket *os.File
+		l, err := net.Listen("tcp", net.JoinHostPort(tcache.ListenHost(), strconv.Itoa(tc.Port)))
+		if err == nil {
+			// The file is a second handle on the socket, and the only one a server is given.
+			socket, err = l.(*net.TCPListener).File()
+			_ = l.Close()
+		}
+		if err != nil {
+			log.Logger().Errorf("transparent cache: the agent could not open the cache server's port, the server opens it itself: %v", err)
+		}
 		go func() {
 			failures, forwardOnly := 0, false
 			for {
@@ -169,6 +185,10 @@ func (*TransparentCacheHook) PreStartHook(ctx context.Context, opts *manager.Pre
 				}
 				if earlySaves {
 					cmd.Env = append(cmd.Env, tcache.EarlySavesEnv+"=1")
+				}
+				if socket != nil {
+					cmd.ExtraFiles = []*os.File{socket}
+					cmd.Env = append(cmd.Env, tcache.ListenerEnv+"=1")
 				}
 				started := time.Now()
 				err := cmd.Start()

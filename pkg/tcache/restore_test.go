@@ -2,15 +2,19 @@ package tcache
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -599,6 +603,66 @@ func TestHealth(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
 			t.Errorf("forward only %v: status %d, body %q", forwardOnly, resp.StatusCode, body)
 		}
+	}
+}
+
+// The agent keeps the port's socket and hands it to every server it starts. A call made while no
+// server runs is not refused: it waits on the socket, and the next server answers it.
+func TestCallWaitsOnTheAgentsSocketForTheNextServer(t *testing.T) {
+	t.Cleanup(func() { debug.SetMemoryLimit(math.MaxInt64) })
+	agent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := agent.(*net.TCPListener).File()
+	agent.Close()
+	if err != nil {
+		t.Skipf("no file for a socket on this system: %v", err)
+	}
+	defer socket.Close()
+	start := func() (stop func()) {
+		l, err := net.FileListener(socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan error, 1)
+		go func() { stopped <- Start(ctx, Options{Listener: l}) }()
+		return func() {
+			cancel()
+			if err := <-stopped; err != nil {
+				t.Errorf("the server stopped with: %v", err)
+			}
+		}
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	call := func() string {
+		resp, err := client.Get("http://" + agent.Addr().String() + "/_warpbuild/health")
+		if err != nil {
+			return err.Error()
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return strings.TrimSpace(string(body))
+	}
+
+	stop := start()
+	if got := call(); got != "ok" {
+		t.Fatalf("with a server running: %q", got)
+	}
+	stop()
+
+	answer := make(chan string, 1)
+	go func() { answer <- call() }()
+	select {
+	case got := <-answer:
+		t.Fatalf("a call with no server running did not wait: %q", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+	stop = start()
+	defer stop()
+	if got := <-answer; got != "ok" {
+		t.Fatalf("the call that waited got %q from the next server", got)
 	}
 }
 

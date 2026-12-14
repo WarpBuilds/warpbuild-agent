@@ -62,11 +62,20 @@ type Options struct {
 	SpoolDir string
 	// EarlySaves is on when the job's last hook waits for the saves. See EarlySavesEnv.
 	EarlySaves bool
+	// Listener is the port's socket, already open, when the agent hands it over. See ListenerEnv.
+	// With none, the server opens the port itself.
+	Listener net.Listener
 }
 
 // WaitSavesPath is where the agent asks the server, at the end of the job, to wait for the saves
 // that are still going to storage.
 const WaitSavesPath = "/_warpbuild/wait-saves"
+
+// ListenerEnv is set by the agent when it hands the server the port's socket, already open, as
+// the first file after the standard three. The agent keeps the socket for as long as it runs. So
+// while a server is down the port stays open, and a call waits there for the next server, where
+// it used to be refused: the artifact steps of a job do not try a refused call again.
+const ListenerEnv = "WARPBUILD_TRANSPARENT_CACHE_LISTENER"
 
 // GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
 const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
@@ -317,8 +326,15 @@ func Start(ctx context.Context, opts Options) error {
 		srv.Close()
 	}()
 
+	l := opts.Listener
+	if l == nil {
+		var err error
+		if l, err = net.Listen("tcp", srv.Addr); err != nil {
+			return err
+		}
+	}
 	log.Logger().Infof("transparent cache server listening on %s", srv.Addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.Serve(l); err != http.ErrServerClosed {
 		return err
 	}
 	return nil
