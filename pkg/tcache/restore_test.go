@@ -1245,7 +1245,7 @@ func TestRestoreSmallDownloadsTakeLittleMemory(t *testing.T) {
 	}
 
 	link := &storageLink{url: storage.URL + "/storage/big", issued: time.Now()}
-	data, _, _, err := s.fetchPieceOnce(t.Context(), link, 0, pieceSize-1, new(atomic.Int64), new(progress))
+	data, _, _, err := s.fetchPieceOnce(t.Context(), link, 0, pieceSize-1, new(flow), new(progress))
 	if err != nil || len(data) != pieceSize || cap(data) != pieceSize {
 		t.Errorf("a full piece: %d bytes in memory for %d, want %d: %v", len(data), cap(data), pieceSize, err)
 	}

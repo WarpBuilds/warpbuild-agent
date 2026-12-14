@@ -168,6 +168,14 @@ type progress struct {
 	limited atomic.Int32 // tries that wait for the VM's download limit now
 }
 
+// flow counts the bytes that come from storage for one download. answered is when storage first
+// answered, in nanoseconds: the first speed is measured from there, so the time storage takes to
+// start on the small first piece does not count as a slow link.
+type flow struct {
+	atomic.Int64
+	answered atomic.Int64
+}
+
 // takePiece gives the memory for a full piece: one that was written to its client and waits to
 // be used again, or new memory when none waits. Without the pieces that wait every piece is new
 // memory, faster than it is given back. Every download finds them, so new memory is made only
@@ -287,10 +295,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// got counts the bytes that come from storage for this download, and since when.
-	var got atomic.Int64
+	var got flow
 	since := time.Now()
 	first, total, status, err := s.fetchPiece(ctx, link, start, firstEnd, &got)
 	<-s.slots
+	if at := got.answered.Load(); at != 0 {
+		since = time.Unix(0, at)
+	}
 	if status == http.StatusRequestedRangeNotSatisfiable {
 		if ranged {
 			// A resume at or past the end of the file.
@@ -370,7 +381,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		n := got.Load()
 		// The first piece gives the first speed, however fast it came.
 		if d := time.Since(since); d >= rateEvery || want == 0 {
-			want = max(2, 1+int(float64(n-seen)/d.Seconds()*windowTime.Seconds()/pieceSize))
+			want = max(2, 1+int(float64(n-seen)/max(d, time.Millisecond).Seconds()*windowTime.Seconds()/pieceSize))
 			since, seen = time.Now(), n
 		}
 		if d := time.Since(probedAt); d >= probeEvery && !settled && window > 0 && (floor > 0 || window <= probeFrom) {
@@ -503,7 +514,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 // fails is repeated. A try that is slow gets a second one next to it on another connection, and
 // the first to finish wins: the slow connection is then closed and not used again. A try next to
 // another holds a piece of memory more, so the VM runs only as many of them as s.spare has room for.
-func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int64, got *atomic.Int64) ([]byte, int64, int, error) {
+func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int64, got *flow) ([]byte, int64, int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -575,7 +586,7 @@ func (s *server) fetchPiece(ctx context.Context, link *storageLink, from, to int
 	}
 }
 
-func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to int64, got *atomic.Int64, mine *progress) ([]byte, int64, int, error) {
+func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to int64, got *flow, mine *progress) ([]byte, int64, int, error) {
 	storageURL, err := s.storageURL(ctx, link)
 	if err != nil {
 		return nil, 0, 0, err
@@ -620,6 +631,8 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 	if err != nil {
 		return nil, 0, resp.StatusCode, fmt.Errorf("storage sent no file size: %q", resp.Header.Get("Content-Range"))
 	}
+
+	got.answered.CompareAndSwap(0, time.Now().UnixNano())
 
 	// Read in chunks, no faster than the VM's download limit. The limit is shared by every piece
 	// of every download, so many restores at once on a host cannot fill its network line.
