@@ -236,6 +236,50 @@ func twirpError(w http.ResponseWriter, r *http.Request, status int, code, text s
 	writeJSON(w, status, body)
 }
 
+// GitHub gives every job a token that lists the refs whose caches the job may read and write: its
+// "ac" claim, as in [{"Scope":"refs/heads/main","Permission":3}]. A job with cache-mode read, or
+// one started by an event that GitHub does not trust, gets no scope it may write, and a job with
+// cache-mode none gets no "ac" claim at all. GitHub's cache refuses such a job with these texts,
+// which the clients know by their start.
+const (
+	textWriteDenied = "cache write denied: token has no writable scopes"
+	textReadDenied  = "cache read denied: token has no readable scopes"
+	scopeRead       = 1
+	scopeWrite      = 2
+)
+
+// tokenAllows says if the token of a cache call has a scope with this permission. A call with no
+// token, or one that cannot be read as GitHub's, is allowed as before: only a token that plainly
+// lacks the permission is refused.
+func tokenAllows(r *http.Request, permission int) bool {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return true
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	var claims map[string]json.RawMessage
+	if err != nil || json.Unmarshal(payload, &claims) != nil {
+		return true
+	}
+	ac, has := claims["ac"]
+	if !has {
+		return false
+	}
+	// The claim is a string that holds the list.
+	var list string
+	var scopes []struct{ Permission int }
+	if json.Unmarshal(ac, &list) != nil || json.Unmarshal([]byte(list), &scopes) != nil {
+		return true
+	}
+	for _, scope := range scopes {
+		if scope.Permission&permission != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // isDocker says if a call comes from BuildKit. BuildKit fails the whole build when a cache save
 // fails, so a Docker save that cannot be stored is answered as done, and noted. See drops.
 func isDocker(r *http.Request) bool { return strings.Contains(r.UserAgent(), "buildkit") }
@@ -325,6 +369,18 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	docker := isDocker(r)
+	// A job that may not write GitHub's cache may not write this one. actions/cache gets GitHub's
+	// own answer and warns. BuildKit fails the build on it, so its save is given up like any
+	// other Docker save that cannot be stored.
+	if !tokenAllows(r, scopeWrite) {
+		if docker {
+			s.startDropped(w, r, req, dropDenied, errors.New(textWriteDenied))
+			return
+		}
+		log.Logger().Infof("transparent cache: save of key %q refused: %s", req.Key, textWriteDenied)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "signed_upload_url": "", "message": textWriteDenied})
+		return
+	}
 	// The cache index of a Docker build lists its layers. With a layer missing, the next build
 	// that reads the index fails, so the index is not saved once a layer was given up.
 	if docker && strings.HasPrefix(req.Key, "index-") && s.drops.any.Load() {

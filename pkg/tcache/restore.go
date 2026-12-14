@@ -123,6 +123,17 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A job that may not read GitHub's cache may not read this one, see tokenAllows. BuildKit
+	// fails the build on a refusal, so it gets a miss.
+	if !tokenAllows(r, scopeRead) {
+		if isDocker(r) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "signed_download_url": "", "matched_key": ""})
+			return
+		}
+		twirpError(w, r, http.StatusForbidden, "permission_denied", textReadDenied, fmt.Errorf("lookup of key %q refused", req.Key))
+		return
+	}
+
 	if l, ok := s.copies.Load(entryKey(req.Key, req.Version)); ok {
 		// This VM saved this key in this job, so it is served from the copy on disk.
 		idBytes := make([]byte, 16)

@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -622,5 +624,138 @@ func TestBlockLayoutLimits(t *testing.T) {
 	e = &entry{firstBlock: make(chan struct{})}
 	if _, _, err := e.layout(context.Background(), 3, 8<<20); err == nil {
 		t.Fatal("a block was laid out with no first block")
+	}
+}
+
+// jobToken makes a token in the shape of GitHub's, with these claims. The server does not check
+// the signature: GitHub's own services do.
+func jobToken(claims string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc([]byte(claims)) + "." + enc([]byte("signature"))
+}
+
+// The "ac" claims that GitHub gave jobs on a push to a branch with each cache-mode, read from
+// real tokens. cache-mode none has no "ac" claim.
+var (
+	tokenWrite     = jobToken(`{"ac":"[{\"Scope\":\"refs/heads/feature\",\"Permission\":3},{\"Scope\":\"refs/heads/main\",\"Permission\":1}]","iss":"x"}`)
+	tokenRead      = jobToken(`{"ac":"[{\"Scope\":\"refs/heads/feature\",\"Permission\":1},{\"Scope\":\"refs/heads/main\",\"Permission\":1}]","iss":"x"}`)
+	tokenWriteOnly = jobToken(`{"ac":"[{\"Scope\":\"refs/heads/feature\",\"Permission\":2}]","iss":"x"}`)
+	tokenNone      = jobToken(`{"iss":"x"}`)
+)
+
+// twirpWith makes a cache call with the job's token, as the clients do.
+func twirpWith(t *testing.T, token, userAgent, base, method, body string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, base+twirpPrefix+method, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+// A job whose token has no scope it may write is refused the save with GitHub's own answer, and
+// nothing is reserved. Any other token saves as before.
+func TestSaveRefusedWhenTheTokenMayNotWrite(t *testing.T) {
+	for _, c := range []struct {
+		name, token string
+		saves       bool
+	}{
+		{"cache-mode write", tokenWrite, true},
+		{"cache-mode write-only", tokenWriteOnly, true},
+		{"cache-mode read", tokenRead, false},
+		{"cache-mode none", tokenNone, false},
+		{"no token", "", true},
+		{"not a token of GitHub", "token", true},
+		{"claims that cannot be read", "a." + base64.RawURLEncoding.EncodeToString([]byte("{")) + ".c", true},
+		{"scopes that cannot be read", jobToken(`{"ac":"not a list"}`), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			backend := newFakeBackend(t)
+			srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL, AuthToken: "token"}))
+			defer srv.Close()
+			status, res := twirpWith(t, c.token, "actions/cache", srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+			backend.mu.Lock()
+			defer backend.mu.Unlock()
+			if c.saves {
+				if status != 200 || res["ok"] != true || backend.reserves != 1 {
+					t.Fatalf("create: status %d, %v, %d reserves; want an upload address", status, res, backend.reserves)
+				}
+				return
+			}
+			if status != 200 || res["ok"] != false || res["message"] != "cache write denied: token has no writable scopes" || backend.reserves != 0 {
+				t.Fatalf("create: status %d, %v, %d reserves; want GitHub's refusal and no reserve", status, res, backend.reserves)
+			}
+		})
+	}
+}
+
+// BuildKit fails the build when a save is refused. So its save with a token that may not write
+// is answered as done, nothing is stored, and the reason is noted for the job log.
+func TestDockerSaveGivenUpWhenTheTokenMayNotWrite(t *testing.T) {
+	backend := newFakeBackend(t)
+	dropsFile := filepath.Join(t.TempDir(), "drops")
+	base := dockerServer(t, backend, dropsFile)
+
+	status, res := twirpWith(t, tokenRead, buildKitAgent, base, "CreateCacheEntry", `{"key":"buildkit-blob-1-sha256:aaa","version":"v1"}`)
+	if status != 200 || res["ok"] != true {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	uploadURL := res["signed_upload_url"].(string)
+	id := make([]byte, 64)
+	put(t, strings.NewReplacer("-", "%2B", "_", "%2F").Replace(uploadURL+"&comp=block&blockid="+base64.URLEncoding.EncodeToString(id)), randomBytes(1<<20))
+	put(t, uploadURL+"&comp=blocklist", nil)
+	finalizeDocker(t, base, "buildkit-blob-1-sha256:aaa", 1<<20)
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if backend.reserves != 0 || backend.saved {
+		t.Fatalf("the save reached the cache service: %d reserves, saved %v", backend.reserves, backend.saved)
+	}
+	wantDrops(t, dropsFile, dropDenied)
+}
+
+// A job whose token has no scope it may read gets GitHub's refusal for a lookup, and BuildKit a
+// miss. The cache service is not asked.
+func TestLookupRefusedWhenTheTokenMayNotRead(t *testing.T) {
+	var lookups atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lookups.Add(1)
+		http.Error(w, `{"code":"NFE_001"}`, http.StatusNotFound)
+	}))
+	defer backend.Close()
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+	const body = `{"key":"k1","version":"v1"}`
+
+	for _, token := range []string{tokenWriteOnly, tokenNone} {
+		status, res := twirpWith(t, token, "actions/cache", srv.URL, "GetCacheEntryDownloadURL", body)
+		if status != http.StatusForbidden || res["msg"] != "cache read denied: token has no readable scopes" {
+			t.Fatalf("lookup: status %d, %v; want GitHub's refusal", status, res)
+		}
+		status, res = twirpWith(t, token, buildKitAgent, srv.URL, "GetCacheEntryDownloadURL", body)
+		if status != 200 || res["ok"] != false {
+			t.Fatalf("lookup by BuildKit: status %d, %v; want a miss", status, res)
+		}
+	}
+	if n := lookups.Load(); n != 0 {
+		t.Fatalf("the cache service was asked %d times", n)
+	}
+	for _, token := range []string{tokenWrite, tokenRead, ""} {
+		status, res := twirpWith(t, token, "actions/cache", srv.URL, "GetCacheEntryDownloadURL", body)
+		if status != 200 || res["ok"] != false {
+			t.Fatalf("lookup: status %d, %v; want a miss from the cache service", status, res)
+		}
+	}
+	if n := lookups.Load(); n != 3 {
+		t.Fatalf("the cache service was asked %d times, want 3", n)
 	}
 }

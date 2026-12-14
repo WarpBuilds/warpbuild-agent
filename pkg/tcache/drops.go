@@ -24,6 +24,7 @@ const (
 	dropNoStorage   = "this runner's cache storage is not supported"
 	dropUnsupported = "it was sent in a form that is not supported"
 	dropEarlier     = "an earlier Docker cache save in this job was given up"
+	dropDenied      = "this job may read the cache and not save to it"
 )
 
 // drops notes the Docker cache saves that were given up. BuildKit fails the whole build when a
