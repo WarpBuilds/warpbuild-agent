@@ -215,7 +215,8 @@ func (s *server) finishInBackground(w http.ResponseWriter, r *http.Request, e *e
 		defer e.mu.Unlock()
 		rec := httptest.NewRecorder()
 		s.commitLocked(rec, r.Clone(context.Background()), e, req, id)
-		if rec.Code != http.StatusOK {
+		// A save that failed is answered with an error, or for actions/cache with ok:false.
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
 			log.Logger().Errorf("transparent cache: the save of %q was answered early, then failed in the background: %s. Later saves of this job are answered when storage has them", req.Key, strings.TrimSpace(rec.Body.String()))
 			s.notSaved.Add(1)
 			s.noSpool.Store(true)

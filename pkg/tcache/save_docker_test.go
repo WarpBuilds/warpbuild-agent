@@ -175,7 +175,7 @@ func TestDockerSaveOverTheLimit(t *testing.T) {
 	wantDrops(t, drops, dropTooLarge)
 }
 
-// actions/cache keeps its error: it only warns, and the job log says why.
+// actions/cache is told its save failed: it only warns, and the job log says why.
 func TestActionsCacheSaveStillReportsAFailure(t *testing.T) {
 	wait := saveRetryWait
 	saveRetryWait = time.Millisecond
@@ -186,11 +186,33 @@ func TestActionsCacheSaveStillReportsAFailure(t *testing.T) {
 	drops := filepath.Join(t.TempDir(), "drops")
 	base := dockerServer(t, backend, drops)
 
+	// ok:false, not an error status: the client would ask again 5 times.
 	status, res := twirpAs(t, "actions/cache-4.0.3", base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
-	if status != http.StatusInternalServerError || res["msg"] != textNotSaved {
+	if status != http.StatusOK || res["ok"] != false || res["message"] != textNotSaved {
 		t.Fatalf("create: status %d, %v", status, res)
 	}
 	wantDrops(t, drops)
+}
+
+// A key that another runner is saving now is refused at once for actions/cache. A Docker save of
+// it is given up, as the layer may never reach storage.
+func TestSaveOfAKeyAnotherRunnerIsSaving(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.reserveFails = http.StatusConflict
+	drops := filepath.Join(t.TempDir(), "drops")
+	base := dockerServer(t, backend, drops)
+
+	status, res := twirpAs(t, "actions/cache-4.0.3", base, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != http.StatusConflict || res["code"] != "already_exists" {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	if backend.reserves != 1 {
+		t.Fatalf("want 1 try at backend-cache, got %d", backend.reserves)
+	}
+	wantDrops(t, drops)
+
+	dockerSave(t, base, "buildkit-blob-1-sha256:aaa", 2<<20)
+	wantDrops(t, drops, dropNoAnswer)
 }
 
 // The note survives in the file for the job's last hook, one reason per line.

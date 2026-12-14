@@ -47,10 +47,11 @@ const (
 	// for maxBytes in parts of minPart.
 	maxBytes = maxParts * partSize
 	maxLinks = maxBytes / minPart
-	// backendTimeout is the longest one call to backend-cache may take.
-	backendTimeout = 30 * time.Second
 	// saveTries is how many times a save asks backend-cache before it gives up.
 	saveTries = 3
+	// After a call to backend-cache gets no answer in backendTimeout, the next calls for
+	// backendDownFor are not made: each would hold its cache step as long again.
+	backendDownFor = time.Minute
 
 	// backend-cache's code for "cache entry already exists".
 	duplicateRequestCode = "FVE_002"
@@ -63,6 +64,9 @@ const (
 const partTries = 5
 
 var partRetryWait = time.Second
+
+// backendTimeout is the longest one call to backend-cache may take.
+var backendTimeout = 30 * time.Second
 
 // saveRetryWait is the wait before the second try of a save's call to backend-cache. Each try
 // after it waits longer.
@@ -132,6 +136,10 @@ type readyCheckKey struct{}
 
 // callBackend calls backend-cache the same way pkg/proxy does.
 func (s *server) callBackend(ctx context.Context, path string, in, out any) error {
+	readyCheck := ctx.Value(readyCheckKey{}) != nil
+	if !readyCheck && time.Now().UnixNano() < s.backendDown.Load() {
+		return errBackendDown
+	}
 	body, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -140,6 +148,7 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	if err != nil {
 		return err
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, backendTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
@@ -150,14 +159,20 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.opts.AuthToken)
 	req.Header.Set(clientHeader, "1")
-	if ctx.Value(readyCheckKey{}) != nil {
+	if readyCheck {
 		req.Header.Set(clientHeader, "ready-check")
 	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		// Only a call that waited its whole time: a refused or dropped connection fails at once
+		// and is tried again, and a client that went away is not backend-cache.
+		if ctx.Err() == context.DeadlineExceeded && !errors.Is(caller.Err(), context.Canceled) {
+			s.backendDown.Store(time.Now().Add(backendDownFor).UnixNano())
+		}
 		return err
 	}
+	s.backendDown.Store(0)
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -170,13 +185,13 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 }
 
 // callBackendForSave calls backend-cache and tries again after an error that may pass: no answer,
-// or a failure on backend-cache's side. Lookups do not try again, so a job never waits for them.
+// or a failure on backend-cache's side. Lookups use it too, within the time of one call.
 func (s *server) callBackendForSave(ctx context.Context, path string, in, out any) error {
 	var err error
 	for try := 1; ; try++ {
 		err = s.callBackend(ctx, path, in, out)
 		var backendErr *backendError
-		if err == nil || try == saveTries || ctx.Err() != nil || (errors.As(err, &backendErr) && backendErr.status < 500) {
+		if err == nil || try == saveTries || ctx.Err() != nil || time.Now().UnixNano() < s.backendDown.Load() || (errors.As(err, &backendErr) && backendErr.status < 500) {
 			return err
 		}
 		log.Logger().Warnf("transparent cache: backend-cache %s failed, try %d: %v", path, try, err)
@@ -186,6 +201,16 @@ func (s *server) callBackendForSave(ctx context.Context, path string, in, out an
 			return err
 		}
 	}
+}
+
+// errBackendDown is the error of a call that is not made, see backendDownFor.
+var errBackendDown = errors.New("backend-cache did not answer a moment ago")
+
+// notSaved tells actions/cache that its save failed. An answer of 500 would make it ask 5 times,
+// each time after the server's own tries; ok:false ends the step with a warning.
+func notSaved(w http.ResponseWriter, err error) {
+	log.Logger().Errorf("transparent cache: internal: %v", err)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": textNotSaved})
 }
 
 // backendError is a reply from backend-cache with a failure status.
@@ -234,6 +259,50 @@ func twirpError(w http.ResponseWriter, r *http.Request, status int, code, text s
 		body["message"] = text
 	}
 	writeJSON(w, status, body)
+}
+
+// GitHub gives every job a token that lists the refs whose caches the job may read and write: its
+// "ac" claim, as in [{"Scope":"refs/heads/main","Permission":3}]. A job with cache-mode read, or
+// one started by an event that GitHub does not trust, gets no scope it may write, and a job with
+// cache-mode none gets no "ac" claim at all. GitHub's cache refuses such a job with these texts,
+// which the clients know by their start.
+const (
+	textWriteDenied = "cache write denied: token has no writable scopes"
+	textReadDenied  = "cache read denied: token has no readable scopes"
+	scopeRead       = 1
+	scopeWrite      = 2
+)
+
+// tokenAllows says if the token of a cache call has a scope with this permission. A call with no
+// token, or one that cannot be read as GitHub's, is allowed as before: only a token that plainly
+// lacks the permission is refused.
+func tokenAllows(r *http.Request, permission int) bool {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return true
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	var claims map[string]json.RawMessage
+	if err != nil || json.Unmarshal(payload, &claims) != nil {
+		return true
+	}
+	ac, has := claims["ac"]
+	if !has {
+		return false
+	}
+	// The claim is a string that holds the list.
+	var list string
+	var scopes []struct{ Permission int }
+	if json.Unmarshal(ac, &list) != nil || json.Unmarshal([]byte(list), &scopes) != nil {
+		return true
+	}
+	for _, scope := range scopes {
+		if scope.Permission&permission != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // isDocker says if a call comes from BuildKit. BuildKit fails the whole build when a cache save
@@ -325,6 +394,18 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	docker := isDocker(r)
+	// A job that may not write GitHub's cache may not write this one. actions/cache gets GitHub's
+	// own answer and warns. BuildKit fails the build on it, so its save is given up like any
+	// other Docker save that cannot be stored.
+	if !tokenAllows(r, scopeWrite) {
+		if docker {
+			s.startDropped(w, r, req, dropDenied, errors.New(textWriteDenied))
+			return
+		}
+		log.Logger().Infof("transparent cache: save of key %q refused: %s", req.Key, textWriteDenied)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "signed_upload_url": "", "message": textWriteDenied})
+		return
+	}
 	// The cache index of a Docker build lists its layers. With a layer missing, the next build
 	// that reads the index fails, so the index is not saved once a layer was given up.
 	if docker && strings.HasPrefix(req.Key, "index-") && s.drops.any.Load() {
@@ -373,7 +454,11 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	}, &res)
 	if err != nil {
 		// A saved key must be already_exists, not ok:false: BuildKit loops on a refused save.
-		if strings.Contains(err.Error(), duplicateRequestCode) {
+		// backend-cache answers 409 when another runner is saving the key now. actions/cache is
+		// told the same, so it does not ask again. Docker is not: that save may still fail, and
+		// its index must not point at a layer that is not in storage.
+		var backendErr *backendError
+		if strings.Contains(err.Error(), duplicateRequestCode) || (!docker && errors.As(err, &backendErr) && backendErr.status == http.StatusConflict) {
 			twirpError(w, r, http.StatusConflict, "already_exists", "this key is already saved", err)
 			return
 		}
@@ -381,7 +466,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 			s.startDropped(w, r, req, dropNoAnswer, err)
 			return
 		}
-		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
+		notSaved(w, err)
 		return
 	}
 	if res.S3 == nil || len(res.S3.PreSignedURLs) == 0 {
@@ -573,6 +658,11 @@ func (s *server) takeBuffer() []byte {
 func (s *server) giveBuffer(buf []byte) {
 	s.idle <- buf[:smallPart]
 	<-s.buffers
+	// With no part waiting for storage, the buffers go back to the VM after idleFree, see
+	// freeMemory. Kept, they would hold 256 MiB until the job ends.
+	if len(s.buffers) == 0 {
+		s.idleTimer.Reset(s.idleFree)
+	}
 }
 
 // putPart sends size bytes of body to storage as parts of each bytes, numbered from first, and
@@ -938,7 +1028,11 @@ func (s *server) commitLocked(w http.ResponseWriter, r *http.Request, e *entry, 
 		Parts:        parts,
 		VCSType:      "github",
 	}, &res); err != nil {
-		fail(http.StatusInternalServerError, "internal", textNotSaved, dropNoAnswer, err)
+		if !e.docker {
+			notSaved(w, err)
+			return
+		}
+		fail(0, "", "", dropNoAnswer, err)
 		return
 	}
 

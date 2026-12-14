@@ -62,11 +62,20 @@ type Options struct {
 	SpoolDir string
 	// EarlySaves is on when the job's last hook waits for the saves. See EarlySavesEnv.
 	EarlySaves bool
+	// Listener is the port's socket, already open, when the agent hands it over. See ListenerEnv.
+	// With none, the server opens the port itself.
+	Listener net.Listener
 }
 
 // WaitSavesPath is where the agent asks the server, at the end of the job, to wait for the saves
 // that are still going to storage.
 const WaitSavesPath = "/_warpbuild/wait-saves"
+
+// ListenerEnv is set by the agent when it hands the server the port's socket, already open, as
+// the first file after the standard three. The agent keeps the socket for as long as it runs. So
+// while a server is down the port stays open, and a call waits there for the next server, where
+// it used to be refused: the artifact steps of a job do not try a refused call again.
+const ListenerEnv = "WARPBUILD_TRANSPARENT_CACHE_LISTENER"
 
 // GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
 const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
@@ -81,18 +90,27 @@ type server struct {
 	drops    *drops
 
 	downloads sync.Map // download id -> signed storage URL
+	// lookupFailed is when lookups began to fail at backend-cache, 0 while they work. See lookupPatience.
+	lookupFailed atomic.Int64
+	// backendDown is until when calls to backend-cache are not made, in nanoseconds. See backendDownFor.
+	backendDown atomic.Int64
 	// Saves answered before they are in storage: see spool.go.
 	copies    sync.Map      // key + version -> *localCopy
 	kept      atomic.Int64  // bytes in copies
 	pending   atomic.Int64  // saves still going to storage
 	notSaved  atomic.Int64  // saves that failed after they were answered
 	noSpool   atomic.Bool   // set after such a failure: later saves are answered when storage has them
-	slots     chan struct{} // see downloadSlots
-	budget    chan struct{} // see downloadBudget
+	slots     chan struct{} // pieces being fetched from storage, see placesFor
+	budget    chan struct{} // places of the downloads' windows past their own one, see download
+	spare     chan struct{} // tries that run next to a slow one, see fetchPiece
+	running   atomic.Int32  // downloads that run, see share
+	pieces    chan []byte   // memory of pieces that waits to be used again, see takePiece
+	unused    atomic.Int32  // pieces that waited and no download took, see freeMemory
+	idleTimer *time.Timer   // gives memory back that downloads do not use, see freeMemory
+	idleFree  time.Duration // the idleFree this server started with
 	buffers   chan struct{} // see uploadBuffers
 	idle      chan []byte   // buffers that wait to be used again, see takeBuffer
 	limit     *rate.Limiter // bytes per second from storage, nil for no cap
-	pieceTime atomic.Int64  // how long a piece usually takes, in nanoseconds; see slowAfter
 
 	// githubURL is GitHub's real results address for this job. The job hook sets it once.
 	githubURL atomic.Pointer[url.URL]
@@ -172,11 +190,17 @@ func localCaller(caller netip.Addr, own []netip.Addr, inside []netip.Prefix) boo
 }
 
 func newHandler(opts Options) http.Handler {
+	_, handler := newServer(opts)
+	return handler
+}
+
+func newServer(opts Options) (*server, http.Handler) {
 	// Pieces of a file go to storage over many connections at once. Keep them open and resume
 	// TLS sessions, because new handshakes burn CPU. HTTP/2 is off: it would put every piece on
 	// one connection.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = downloadSlots
+	places := placesFor(vmMemory())
+	transport.MaxIdleConnsPerHost = places
 	transport.TLSClientConfig = &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(0)}
 	// The answer must start within this time once the request is sent. Without it, a call that
 	// hangs would hang the job's step with it.
@@ -184,7 +208,10 @@ func newHandler(opts Options) http.Handler {
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
+	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, places), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, places), spare: make(chan struct{}, spareTries(places)), pieces: make(chan []byte, places+spareTries(places)), drops: newDrops(opts.DropsFile)}
+	s.idleFree = idleFree
+	s.idleTimer = time.AfterFunc(idleFree, s.freeMemory)
+	s.idleTimer.Stop()
 
 	s.notSaved.Store(lostSaves(opts.SpoolDir))
 
@@ -218,7 +245,7 @@ func newHandler(opts Options) http.Handler {
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
 		})
 		mux.HandleFunc("/", s.forward)
-		return mux
+		return s, mux
 	}
 	// The cache calls are served for clients that send JSON: actions/cache and BuildKit. A client
 	// that sends protobuf, as sccache does, is passed on to GitHub's cache like any other call.
@@ -241,15 +268,66 @@ func newHandler(opts Options) http.Handler {
 	mux.HandleFunc("POST "+twirpPrefix+"GetCacheEntryDownloadURL", jsonOnly(s.getDownloadURL))
 	mux.HandleFunc("GET /download/{id}", s.download)
 	mux.HandleFunc("/", s.forward)
-	return mux
+	return s, mux
 }
 
 // memoryLimit is what the cache server tries to stay under. It is not a hard stop: past it the
-// server gives memory back sooner, so it leaves the VM's memory to the job.
-const memoryLimit = 768 << 20
+// server gives memory back sooner, so it leaves the VM's memory to the job. It has to be above
+// what the server holds when it works as it should, or it would give memory back all the time.
+//
+// Downloads hold pieces of pieceSize, and no more than these: one for each of the places, from
+// the budget that all downloads share, one more for each download, its own, and one for each try
+// that runs next to a slow one. The limit has room for 8 downloads at once. On top come 512 MiB
+// for uploads and all the rest: the parts that wait for storage hold 256 MiB at most, see
+// uploadBuffers.
+//
+// That is 1216 MiB on a VM with 32 places and 784 MiB on one with 8.
+func memoryLimit(places int) int64 {
+	return int64(places+spareTries(places)+8)*pieceSize + 512<<20
+}
+
+// spareTries is how many tries may run next to a slow one at once on a VM with this many places.
+func spareTries(places int) int {
+	return max(1, places/8)
+}
+
+// idleFree is how long memory that no download uses waits before it goes back to the VM. Long
+// enough that downloads that follow each other use the memory again.
+var idleFree = 5 * time.Second
+
+// freeMemory gives the memory that downloads do not use back to the VM. Go would keep it for
+// minutes, and the pieces that wait to be used again stay until then. When no download runs,
+// every piece that waits goes. While downloads run it comes again every idleFree, and the pieces
+// that no download took since the last time go: a burst of downloads leaves many behind, and one
+// slow download that is still open must not keep them.
+func (s *server) freeMemory() {
+	n := len(s.pieces)
+	if s.running.Load() > 0 {
+		n = min(n, int(s.unused.Load()))
+		s.idleTimer.Reset(s.idleFree)
+	}
+	for range n {
+		select {
+		case <-s.pieces:
+		default:
+		}
+	}
+	s.unused.Store(int32(len(s.pieces)))
+	// Upload buffers go too while no part waits for storage. A part that starts takes one first.
+	for len(s.buffers) == 0 && len(s.idle) > 0 {
+		select {
+		case <-s.idle:
+			n++
+		default:
+		}
+	}
+	if n > 0 || s.running.Load() == 0 {
+		debug.FreeOSMemory()
+	}
+}
 
 func Start(ctx context.Context, opts Options) error {
-	debug.SetMemoryLimit(memoryLimit)
+	debug.SetMemoryLimit(memoryLimit(placesFor(vmMemory())))
 	// A forward-only server writes no saves to disk. It reads the notes of early answers there.
 	if opts.SpoolDir == "" && opts.EarlySaves {
 		opts.SpoolDir = spoolDirFor(SpoolDir())
@@ -260,8 +338,15 @@ func Start(ctx context.Context, opts Options) error {
 		srv.Close()
 	}()
 
+	l := opts.Listener
+	if l == nil {
+		var err error
+		if l, err = net.Listen("tcp", srv.Addr); err != nil {
+			return err
+		}
+	}
 	log.Logger().Infof("transparent cache server listening on %s", srv.Addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.Serve(l); err != http.ErrServerClosed {
 		return err
 	}
 	return nil
