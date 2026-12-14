@@ -18,6 +18,8 @@ import (
 )
 
 const (
+	warpdriveHelper = "/run/warpbuild-warpdrive"
+
 	driveAvailable = "available"
 	driveFailed    = "failed"
 	driveReady     = "ready"
@@ -30,19 +32,8 @@ type warpdriveGuest struct {
 	paths []string
 }
 
-func warpdriveHelper() string {
-	switch runtime.GOOS {
-	case "linux":
-		return "/run/warpbuild-warpdrive"
-	case "darwin":
-		return "/private/var/run/warpbuild-warpdrive"
-	default:
-		return ""
-	}
-}
-
 func detectWarpdrive(enabled bool, helper string) warpdriveGuest {
-	if !enabled || helper == "" {
+	if runtime.GOOS != "linux" || !enabled || helper == "" {
 		return warpdriveGuest{}
 	}
 	// The helper creates this directory before it changes any mounts. An
@@ -101,28 +92,21 @@ func mountWarpdrive(ctx context.Context, paths []string) error {
 }
 
 func warpdriveCommand(ctx context.Context, paths []string) (*exec.Cmd, error) {
-	helper := warpdriveHelper()
-	if helper == "" {
+	if runtime.GOOS != "linux" {
 		return nil, errors.New("unsupported Warpdrive platform")
 	}
 	if len(paths) == 0 {
 		return nil, errors.New("no Warpdrive paths")
 	}
-	// Linux may mount /run with noexec. Invoke bash explicitly on both platforms.
-	program := "/bin/bash"
-	var args []string
-	if runtime.GOOS == "linux" {
-		args = []string{"-n", program}
-		program = "/usr/bin/sudo"
-	}
-	args = append(args, helper)
+	// Invoke bash explicitly because /run may be mounted with noexec.
+	args := []string{"-n", "/bin/bash", warpdriveHelper}
 	for _, path := range paths {
 		if !filepath.IsAbs(path) || path == "/" || filepath.Clean(path) != path || strings.ContainsFunc(path, unicode.IsControl) {
 			return nil, errors.New("invalid Warpdrive path")
 		}
 		args = append(args, base64.StdEncoding.EncodeToString([]byte(path)))
 	}
-	cmd := exec.CommandContext(ctx, program, args...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", args...)
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"}
 	cmd.WaitDelay = 2 * time.Second

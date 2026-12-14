@@ -17,9 +17,6 @@ import (
 )
 
 func TestWarpdriveCapability(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX helper permissions")
-	}
 	helper := filepath.Join(t.TempDir(), "helper")
 	check := func(enabled bool, want string) {
 		t.Helper()
@@ -36,11 +33,15 @@ func TestWarpdriveCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false, "")
-	check(true, driveAvailable)
+	available, restarted := "", ""
+	if runtime.GOOS == "linux" {
+		available, restarted = driveAvailable, driveFailed
+	}
+	check(true, available)
 	if err := os.Mkdir(helper+".attempt", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	check(true, driveFailed)
+	check(true, restarted)
 }
 
 func TestWarpdriveAllocationPoll(t *testing.T) {
@@ -131,19 +132,19 @@ func TestWarpdrivePlainAssignment(t *testing.T) {
 }
 
 func TestWarpdriveCommand(t *testing.T) {
-	if warpdriveHelper() == "" {
-		t.Skip("no guest helper on this platform")
-	}
 	t.Setenv("BASH_ENV", "/unexpected")
 	paths := []string{"/home/runner/cache with spaces", "/cache/$(touch unexpected)"}
 	cmd, err := warpdriveCommand(t.Context(), paths)
+	if runtime.GOOS != "linux" {
+		if cmd != nil || err == nil {
+			t.Fatalf("unexpected Warpdrive command on %s", runtime.GOOS)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/bin/bash", warpdriveHelper()}
-	if runtime.GOOS == "linux" {
-		want = slices.Concat([]string{"/usr/bin/sudo", "-n"}, want)
-	}
+	want := []string{"/usr/bin/sudo", "-n", "/bin/bash", "/run/warpbuild-warpdrive"}
 	for _, p := range paths {
 		want = append(want, base64.StdEncoding.EncodeToString([]byte(p)))
 	}

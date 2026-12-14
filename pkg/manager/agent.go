@@ -124,7 +124,7 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 		return fmt.Errorf("exit file location is required")
 	}
 
-	drive := detectWarpdrive(a.opts.WarmWarpdrive, warpdriveHelper())
+	drive := detectWarpdrive(a.opts.WarmWarpdrive, warpdriveHelper)
 	ticker := time.NewTicker(Interval)
 	defer ticker.Stop()
 	for {
