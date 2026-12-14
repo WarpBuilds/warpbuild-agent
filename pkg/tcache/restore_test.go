@@ -977,16 +977,15 @@ func TestRestoreSlowStreamsGetManyAtOnce(t *testing.T) {
 	storage.mu.Lock()
 	defer storage.mu.Unlock()
 	t.Logf("took %v, 12 pieces at once after %v, %d requests after the first piece, %d at once", took.Round(time.Millisecond), many.Round(time.Millisecond), storage.asked, storage.most)
-	// The small first piece is there at once, and the 16 after it take 4 seconds when they come
-	// together: the rest of the first 16 MiB and 15 full pieces.
+	// The first piece takes 4 seconds, and the 15 after it 4 seconds more when they come together.
 	if many == 0 || many > 6*time.Second {
-		t.Errorf("12 pieces were asked for at once after %v, want soon after the first piece", many)
+		t.Errorf("12 pieces were asked for at once after %v, want soon after the first piece's 4 s", many)
 	}
 	if took > 12*time.Second {
-		t.Errorf("the download took %v, want about 5 s: one piece at a time takes 64 s", took)
+		t.Errorf("the download took %v, want about 8 s: one piece at a time takes 64 s", took)
 	}
-	if storage.asked != count {
-		t.Errorf("storage got %d requests for %d pieces", storage.asked, count)
+	if storage.asked != count-1 {
+		t.Errorf("storage got %d requests for %d pieces", storage.asked, count-1)
 	}
 }
 
@@ -1013,11 +1012,11 @@ func TestRestoreVerySlowStreamsGetManyAtOnce(t *testing.T) {
 	if storage.most < 8 {
 		t.Errorf("%d pieces were asked for at once, want 8 or more", storage.most)
 	}
-	if took > 45*time.Second {
-		t.Errorf("the download took %v, want about 26 s: two pieces at a time take 96 s", took)
+	if took > 60*time.Second {
+		t.Errorf("the download took %v, want about 41 s: two pieces at a time take 104 s", took)
 	}
-	if storage.asked != count {
-		t.Errorf("storage got %d requests for %d pieces", storage.asked, count)
+	if storage.asked != count-1 {
+		t.Errorf("storage got %d requests for %d pieces", storage.asked, count-1)
 	}
 }
 
@@ -1061,8 +1060,8 @@ func TestRestoreOpensItsWindowFromTheStart(t *testing.T) {
 	if storage.most > 5 {
 		t.Errorf("%d pieces were asked for at once, and the download's share is 5", storage.most)
 	}
-	if storage.asked != 12 {
-		t.Errorf("storage was asked for %d pieces after the first, want 12: the rest of the first 16 MiB and 11 full ones", storage.asked)
+	if storage.asked != 11 {
+		t.Errorf("storage was asked for %d pieces after the first, want 11 of 16 MiB", storage.asked)
 	}
 }
 
@@ -1099,9 +1098,8 @@ func TestRestoreNoSecondTryUnderTheDownloadLimit(t *testing.T) {
 // A download with few pieces left takes no more places than it has pieces to ask for.
 func TestRestoreTakesNoPlacesItCannotUse(t *testing.T) {
 	smallVM(t)
-	// The small first piece, and 4 that are asked for at once: the rest of the first 16 MiB and 3
-	// full pieces. One of those places is the download's own.
-	size := 4 * pieceSize
+	// 5 pieces: the first, and 4 that are asked for at once. One of those places is the download's own.
+	size := 5 * pieceSize
 	storage := newPieceStorage(t, map[string]int{"short": size})
 	asked, checked := make(chan struct{}), make(chan struct{})
 	storage.arrived = func(key string, _ bool) {
@@ -1245,7 +1243,7 @@ func TestRestoreSmallDownloadsTakeLittleMemory(t *testing.T) {
 	}
 
 	link := &storageLink{url: storage.URL + "/storage/big", issued: time.Now()}
-	data, _, _, err := s.fetchPieceOnce(t.Context(), link, 0, pieceSize-1, new(flow), new(progress))
+	data, _, _, err := s.fetchPieceOnce(t.Context(), link, 0, pieceSize-1, new(atomic.Int64), new(progress))
 	if err != nil || len(data) != pieceSize || cap(data) != pieceSize {
 		t.Errorf("a full piece: %d bytes in memory for %d, want %d: %v", len(data), cap(data), pieceSize, err)
 	}
