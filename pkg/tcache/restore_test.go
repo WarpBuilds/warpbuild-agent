@@ -677,6 +677,45 @@ func TestRestorePieceRefusedSeveralTimes(t *testing.T) {
 	}
 }
 
+// Storage cuts one piece short and does not say how much it sends. The piece is fetched again,
+// and the client gets the whole file with no hole in it.
+func TestRestorePieceCutShort(t *testing.T) {
+	file := randomBytes(4 * pieceSize)
+	var asked atomic.Int32
+	mux := http.NewServeMux()
+	var backendURL string
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+			S3:         &proxy.S3GetCacheResponse{PreSignedURL: backendURL + "/storage/file"},
+			CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "hit"},
+		})
+	})
+	mux.HandleFunc("GET /storage/file", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", 2*pieceSize)) && asked.Add(1) == 1 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 2*pieceSize, 3*pieceSize-1, len(file)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(file[2*pieceSize : 2*pieceSize+pieceSize/2])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	})
+	backend := httptest.NewServer(mux)
+	defer backend.Close()
+	backendURL = backend.URL
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	defer srv.Close()
+
+	_, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"hit","version":"v1"}`)
+	_, body := get(t, res["signed_download_url"].(string))
+	if !bytes.Equal(body, file) {
+		t.Fatalf("got %d bytes, want the %d of the file", len(body), len(file))
+	}
+	if n := asked.Load(); n != 2 {
+		t.Errorf("storage was asked for the cut piece %d times, want 2", n)
+	}
+}
+
 // smallVM makes the servers of a test run as on a VM of 2 GB, which has 8 places. The test's
 // files can then be small.
 func smallVM(t *testing.T) {
@@ -938,15 +977,47 @@ func TestRestoreSlowStreamsGetManyAtOnce(t *testing.T) {
 	storage.mu.Lock()
 	defer storage.mu.Unlock()
 	t.Logf("took %v, 12 pieces at once after %v, %d requests after the first piece, %d at once", took.Round(time.Millisecond), many.Round(time.Millisecond), storage.asked, storage.most)
-	// The first piece takes 4 seconds, and the 15 after it 4 seconds more when they come together.
+	// The small first piece is there at once, and the 16 after it take 4 seconds when they come
+	// together: the rest of the first 16 MiB and 15 full pieces.
 	if many == 0 || many > 6*time.Second {
-		t.Errorf("12 pieces were asked for at once after %v, want soon after the first piece's 4 s", many)
+		t.Errorf("12 pieces were asked for at once after %v, want soon after the first piece", many)
 	}
 	if took > 12*time.Second {
-		t.Errorf("the download took %v, want about 8 s: one piece at a time takes 64 s", took)
+		t.Errorf("the download took %v, want about 5 s: one piece at a time takes 64 s", took)
 	}
-	if storage.asked != count-1 {
-		t.Errorf("storage got %d requests for %d pieces", storage.asked, count-1)
+	if storage.asked != count {
+		t.Errorf("storage got %d requests for %d pieces", storage.asked, count)
+	}
+}
+
+// Every request brings 1 MiB a second, however many there are: too slow for the speed to ask for
+// more than 2 pieces at once. The download still finds that more pieces bring more, and asks for
+// many at once.
+func TestRestoreVerySlowStreamsGetManyAtOnce(t *testing.T) {
+	vmOf(t, 16<<30)
+	const count = 12
+	storage := newPieceStorage(t, map[string]int{"unread": count * pieceSize})
+	storage.perSecond = 1 << 20
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: storage.URL}))
+	defer srv.Close()
+
+	began := time.Now()
+	n := storage.fetch(t, srv.URL, "unread")
+	took := time.Since(began)
+	if n != count*pieceSize {
+		t.Fatalf("got %d bytes, want %d", n, count*pieceSize)
+	}
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	t.Logf("took %v, %d requests after the first piece, %d at once", took.Round(time.Millisecond), storage.asked, storage.most)
+	if storage.most < 8 {
+		t.Errorf("%d pieces were asked for at once, want 8 or more", storage.most)
+	}
+	if took > 45*time.Second {
+		t.Errorf("the download took %v, want about 26 s: two pieces at a time take 96 s", took)
+	}
+	if storage.asked != count {
+		t.Errorf("storage got %d requests for %d pieces", storage.asked, count)
 	}
 }
 
@@ -990,8 +1061,8 @@ func TestRestoreOpensItsWindowFromTheStart(t *testing.T) {
 	if storage.most > 5 {
 		t.Errorf("%d pieces were asked for at once, and the download's share is 5", storage.most)
 	}
-	if storage.asked != 11 {
-		t.Errorf("storage was asked for %d pieces after the first, want 11 of 16 MiB", storage.asked)
+	if storage.asked != 12 {
+		t.Errorf("storage was asked for %d pieces after the first, want 12: the rest of the first 16 MiB and 11 full ones", storage.asked)
 	}
 }
 
@@ -1028,8 +1099,9 @@ func TestRestoreNoSecondTryUnderTheDownloadLimit(t *testing.T) {
 // A download with few pieces left takes no more places than it has pieces to ask for.
 func TestRestoreTakesNoPlacesItCannotUse(t *testing.T) {
 	smallVM(t)
-	// 5 pieces: the first, and 4 that are asked for at once. One of those places is the download's own.
-	size := 5 * pieceSize
+	// The small first piece, and 4 that are asked for at once: the rest of the first 16 MiB and 3
+	// full pieces. One of those places is the download's own.
+	size := 4 * pieceSize
 	storage := newPieceStorage(t, map[string]int{"short": size})
 	asked, checked := make(chan struct{}), make(chan struct{})
 	storage.arrived = func(key string, _ bool) {

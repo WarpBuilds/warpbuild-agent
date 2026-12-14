@@ -57,9 +57,22 @@ const (
 	// would only make each one late. Where every connection brings its own speed, as on data that
 	// was never read, each piece more adds speed and the window opens fast. The one piece more is
 	// what finds that out. In windowTime a connection of 1.7 MB a second brings a piece: below
-	// that, more pieces at once are not asked for.
+	// that, the speed alone never asks for more pieces at once.
 	windowTime = 10 * time.Second
 	rateEvery  = 250 * time.Millisecond
+	// So every probeEvery the download also tries twice the pieces. When each piece still brings
+	// at least probeKeep of what it brought before, the connections do not share one speed, and
+	// the download keeps the pieces and tries twice as many again. When each brings less, the
+	// link is what is slow: the window goes back to what it was and is not tried again.
+	probeEvery = 3 * time.Second
+	probeKeep  = 0.75
+	// The client gets no answer before the first piece is there, and it gives up after 5 seconds
+	// with no data. So the first piece is small: even a connection at slowFloor brings it in time.
+	// The piece after it is the rest of the first pieceSize, so every later piece is a full one.
+	firstSize = 1 << 20
+	// A try is probed only from a window of up to probeFrom pieces: a window that the speed
+	// opened further is on a link that carries it, and twice as many would be far too many.
+	probeFrom = 4
 )
 
 // vmMemory reads the VM's memory in bytes, 0 when it cannot be read.
@@ -260,7 +273,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The first piece also tells us the size of the file. A HEAD only wants the size.
-	firstEnd := start + pieceSize - 1
+	firstEnd := start + firstSize - 1
 	if end >= 0 && end < firstEnd {
 		firstEnd = end
 	}
@@ -328,8 +341,13 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	// The first place of the window is the download's own, so it always goes on. Every place
 	// more comes out of s.budget, which all downloads on the VM share, so many downloads at once
 	// cannot fill the VM's memory.
-	window, want := 0, 0
-	left := (end - start - int64(len(first)) + pieceSize) / pieceSize
+	window, want, floor := 0, 0, 0
+	// next is where the piece after the one that holds from starts.
+	next := func(from int64) int64 { return start + ((from-start)/pieceSize+1)*pieceSize }
+	left := int64(0)
+	if off := int64(len(first)); off <= end-start {
+		left = (end-start)/pieceSize - off/pieceSize + 1
+	}
 	// free gives a place of the window back.
 	free := func() {
 		if window--; window >= 1 {
@@ -342,14 +360,29 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	tokens := make(chan struct{}, cap(s.slots))
+	// seen and probed are the bytes from storage at the last look at the speed and at the last
+	// probe. good is the window of the last probe that each piece kept its speed in, and each is
+	// that speed. See probeEvery.
+	seen, probed, probedAt := int64(0), got.Load(), time.Now()
+	good, each, settled := 0, 0.0, false
 	// open opens the window as far as the speed allows and the budget has places.
 	open := func() {
+		n := got.Load()
 		// The first piece gives the first speed, however fast it came.
 		if d := time.Since(since); d >= rateEvery || want == 0 {
-			want = max(2, 1+int(float64(got.Swap(0))/d.Seconds()*windowTime.Seconds()/pieceSize))
-			since = time.Now()
+			want = max(2, 1+int(float64(n-seen)/d.Seconds()*windowTime.Seconds()/pieceSize))
+			since, seen = time.Now(), n
 		}
-		for window < min(want, 1+s.share()) && left > 0 {
+		if d := time.Since(probedAt); d >= probeEvery && !settled && window > 0 && (floor > 0 || window <= probeFrom) {
+			// With no bytes at all there is nothing to compare: the next probe decides.
+			if now := float64(n-probed) / d.Seconds() / float64(window); now >= probeKeep*each && now > 0 {
+				good, each, floor = window, now, 2*window
+			} else if now > 0 {
+				floor, settled = good, true
+			}
+			probed, probedAt = n, time.Now()
+		}
+		for window < min(max(want, floor), 1+s.share()) && left > 0 {
 			if window >= 1 {
 				select {
 				case s.budget <- struct{}{}:
@@ -366,7 +399,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	pieces := make(chan chan piece, cap(s.slots))
 	go func() {
 		defer close(pieces)
-		for from := start + int64(len(first)); from <= end; from += pieceSize {
+		for from := start + int64(len(first)); from <= end; from = next(from) {
 			select {
 			case <-tokens:
 			case <-ctx.Done():
@@ -384,7 +417,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 				c <- piece{err: ctx.Err()}
 				return
 			}
-			to := min(from+pieceSize-1, end)
+			to := min(next(from)-1, end)
 			go func() {
 				data, _, _, err := s.fetchPiece(ctx, link, from, to, &got)
 				<-s.slots
@@ -590,24 +623,19 @@ func (s *server) fetchPieceOnce(ctx context.Context, link *storageLink, from, to
 
 	// Read in chunks, no faster than the VM's download limit. The limit is shared by every piece
 	// of every download, so many restores at once on a host cannot fill its network line.
-	// Room for exactly what storage sends: a small file takes little memory, and a buffer that
-	// grows by itself ends up twice as large.
-	length := to - from + 1
-	if resp.ContentLength >= 0 {
-		length = min(length, resp.ContentLength)
-	}
+	// Room for exactly the bytes asked for that the file has: a small file takes little memory, and
+	// a buffer that grows by itself ends up twice as large. A try that storage cuts short has
+	// failed, also when storage did not say how much it sends: a short piece would leave a hole
+	// in the download.
+	length := max(0, min(to, total-1)-from+1)
 	var data []byte
-	if length == pieceSize {
+	if length > pieceSize/2 {
 		data = s.takePiece()
 	} else {
 		data = make([]byte, length)
 	}
 	for done := int64(0); done < length; {
 		n, err := io.ReadFull(resp.Body, data[done:min(done+limitChunk, length)])
-		if (err == io.EOF || err == io.ErrUnexpectedEOF) && resp.ContentLength < 0 {
-			// Storage did not say how much it sends: this is all of it.
-			length, err = done+int64(n), nil
-		}
 		if err == nil && s.limit != nil {
 			mine.limited.Add(1)
 			err = s.limit.WaitN(ctx, n)
