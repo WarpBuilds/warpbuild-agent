@@ -2,6 +2,7 @@ package tcache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +33,20 @@ const (
 	// One entry is at most maxParts parts of partSize: 10 GB, the same limit as GitHub's cache.
 	maxParts = 160
 	partSize = 64 << 20
+	// Each part goes to storage as splitParts smaller parts sent at once: one connection to
+	// storage carries about 30 MB/s, so one part at a time made a save about twice as slow as
+	// GitHub's cache. Storage wants parts of at least 5 MiB.
+	splitParts = 4
+	smallPart  = partSize / splitParts
+	// uploadBuffers is how many small parts may wait in memory for storage at once, for all
+	// uploads together: 256 MiB.
+	uploadBuffers = 16
+	// minPart is the smallest part storage takes, but for the last part of a file.
+	minPart = 5 << 20
+	// maxBytes is the most one entry holds, and maxLinks the upload links a save asks for: enough
+	// for maxBytes in parts of minPart.
+	maxBytes = maxParts * partSize
+	maxLinks = maxBytes / minPart
 	// backendTimeout is the longest one call to backend-cache may take.
 	backendTimeout = 30 * time.Second
 	// saveTries is how many times a save asks backend-cache before it gives up.
@@ -40,6 +57,12 @@ const (
 	// cacheMissCode is in backend-cache's answer when a key is not found.
 	cacheMissCode = "NFE_001"
 )
+
+// partTries is how many times a collected part is sent before the save is given up. partRetryWait
+// is the wait after the first failed try; each try after it waits longer.
+const partTries = 5
+
+var partRetryWait = time.Second
 
 // saveRetryWait is the wait before the second try of a save's call to backend-cache. Each try
 // after it waits longer.
@@ -61,10 +84,28 @@ type entry struct {
 	complete bool
 
 	// BuildKit sends 1 MiB blocks one after another. Storage needs parts of at least 5 MiB, so
-	// they are collected here and sent as one part when partSize is reached.
+	// they are collected here and sent as one part when smallPart is reached. The parts are sent
+	// in the background, so BuildKit can go on with the next blocks.
 	buf       bytes.Buffer
 	nextBlock int
 	nextPart  int
+	sending   sync.WaitGroup
+	// sendErr is the first part that failed in the background. Guarded by sentMu, not mu: the
+	// background sends do not take mu.
+	sentMu    sync.Mutex
+	sendErr   error
+	sentParts map[int]string
+	sentSizes map[int]int64
+
+	// sendSlots limits the parts of this upload that flush sends in the background at once, so
+	// one Docker save does not take every buffer.
+	sendSlots chan struct{}
+
+	// blockSize is the size of the first block of actions/cache, set once when firstBlock is
+	// closed. Every block but the last has this size. See layout.
+	blockSize    int64
+	firstBlock   chan struct{}
+	setBlockSize sync.Once
 
 	// active is when the client last sent something for this upload, in Unix nanoseconds.
 	active atomic.Int64
@@ -168,6 +209,7 @@ const (
 	textRefused     = "WarpBuild cache: storage refused this entry and it was not saved."
 	textTooLarge    = "WarpBuild cache: this entry is over the 10 GB limit and was not saved."
 	textUnsupported = "WarpBuild cache: this cache client is not supported, and the entry was not saved."
+	textSmallBlocks = "WarpBuild cache: upload blocks under 5 MiB are not supported, and the entry was not saved. Use a larger CACHE_UPLOAD_CHUNK_SIZE."
 	textUnreadable  = "WarpBuild cache: the request could not be read."
 	// BuildKit fails the whole build when a cache save fails, unless it is told not to.
 	textBuildKit = " To keep the build going when a cache save fails, add ignore-error=true to cache-to."
@@ -256,6 +298,8 @@ var (
 	errOverLimit = errors.New("over the limit")
 	// errUnsupported is an upload in a shape that only an unknown client sends.
 	errUnsupported = errors.New("not supported")
+	// errSmallBlocks is an upload in blocks that are smaller than storage takes.
+	errSmallBlocks = errors.New("blocks under 5 MiB")
 )
 
 type twirpRequest struct {
@@ -305,11 +349,16 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		return true
 	})
 
+	// A Docker save only has parts of smallPart, so it needs fewer links.
+	links := uint(maxLinks)
+	if docker {
+		links = maxBytes / smallPart
+	}
 	var res proxy.ReserveCacheResponse
 	err := s.callBackendForSave(r.Context(), "/reserve", proxy.ReserveCacheRequest{
 		CacheKey:       req.Key,
 		CacheVersion:   req.Version,
-		NumberOfChunks: maxParts,
+		NumberOfChunks: links,
 		ContentType:    "application/octet-stream",
 	}, &res)
 	if err != nil {
@@ -341,7 +390,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 		twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 		return
 	}
-	e := &entry{key: req.Key, version: req.Version, upload: res.S3, docker: docker, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1}
+	e := &entry{key: req.Key, version: req.Version, upload: res.S3, docker: docker, parts: map[int]string{}, sizes: map[int]int64{}, nextPart: 1, sendSlots: make(chan struct{}, splitParts), firstBlock: make(chan struct{})}
 	e.active.Store(time.Now().UnixNano())
 	s.entries.Store(id, e)
 	writeUploadAddress(w, r, id)
@@ -387,6 +436,9 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		if err = s.flushFullParts(r.Context(), e); err == nil && e.buf.Len() > 0 {
 			err = s.flush(r.Context(), e, e.buf.Len())
 		}
+		if err == nil {
+			err = waitSent(e)
+		}
 		e.complete = err == nil
 		e.mu.Unlock()
 	case "block":
@@ -396,11 +448,14 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err != nil:
 		case len(blockID) == 48:
-			// actions/cache: 36-char uuid + 12-digit index. Big blocks, many at once: each block
-			// is one part and is streamed straight through.
-			var index int
+			// actions/cache: 36-char uuid + 12-digit index. Big blocks, many at once.
+			var index, first int
+			var each int64
 			if index, err = strconv.Atoi(string(blockID[36:])); err == nil {
-				err = s.putPart(r.Context(), e, index+1, r.Body, r.ContentLength)
+				first, each, err = e.layout(r.Context(), index, r.ContentLength)
+			}
+			if err == nil {
+				err = s.putPart(r.Context(), e, first, each, r.Body, r.ContentLength)
 			}
 		case len(blockID) == 64:
 			// BuildKit: index is big-endian at bytes 16-19.
@@ -410,7 +465,9 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	case "":
 		// The whole file in one PUT.
-		if err = s.putPart(r.Context(), e, 1, r.Body, r.ContentLength); err == nil {
+		if r.ContentLength > maxBytes {
+			err = fmt.Errorf("%w: a file of %d bytes", errOverLimit, r.ContentLength)
+		} else if err = s.putPart(r.Context(), e, 1, smallPart, r.Body, r.ContentLength); err == nil {
 			e.mu.Lock()
 			e.complete = true
 			e.mu.Unlock()
@@ -429,9 +486,15 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Logger().Errorf("transparent cache: upload failed: %v", err)
 		// The client tries a 500 again, many times. An upload that can never work must not get one.
+		// Its answer is read by the client only after the client has sent the whole block.
+		if errors.Is(err, errOverLimit) || errors.Is(err, errSmallBlocks) || errors.Is(err, errUnsupported) {
+			io.Copy(io.Discard, r.Body)
+		}
 		switch {
 		case errors.Is(err, errOverLimit):
 			http.Error(w, textTooLarge, http.StatusRequestEntityTooLarge)
+		case errors.Is(err, errSmallBlocks):
+			http.Error(w, textSmallBlocks, http.StatusBadRequest)
 		case errors.Is(err, errUnsupported):
 			http.Error(w, textUnsupported, http.StatusBadRequest)
 		default:
@@ -449,14 +512,117 @@ func uploaded(w http.ResponseWriter, id string) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// putPart streams one part to storage and records its ETag.
-func (s *server) putPart(ctx context.Context, e *entry, part int, body io.Reader, size int64) error {
-	etag, err := s.sendPart(ctx, e, part, body, size)
+// layout says how block number index of an actions/cache save goes to storage: the number of its
+// first part, and the size its parts are cut to. Storage wants every part of a file but the last
+// to be the same size, and the blocks come many at once, so the parts of all blocks are laid out by
+// the size of the first block: every block but the last has that size (CACHE_UPLOAD_CHUNK_SIZE).
+// A block of a whole number of small parts is cut into them. Any other block is one part, as
+// big as it is. A later block waits here until the first block has come.
+func (e *entry) layout(ctx context.Context, index int, size int64) (int, int64, error) {
+	if index == 0 && size >= 0 {
+		e.setBlockSize.Do(func() {
+			e.blockSize = size
+			close(e.firstBlock)
+		})
+	}
+	select {
+	case <-e.firstBlock:
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	case <-time.After(uploadIdleAfter):
+		// The client is gone, or it sends its first block last, which none does.
+		return 0, 0, fmt.Errorf("the first block of the upload did not come")
+	}
+	switch {
+	case size < 0 || size > e.blockSize:
+		return 0, 0, fmt.Errorf("%w: a block of %d bytes, the first block has %d", errUnsupported, size, e.blockSize)
+	case int64(index)*e.blockSize+size > maxBytes:
+		return 0, 0, fmt.Errorf("%w: block %d of %d bytes", errOverLimit, index, e.blockSize)
+	case e.blockSize%smallPart == 0:
+		return index*int(e.blockSize/smallPart) + 1, smallPart, nil
+	case index > 0 && e.blockSize < minPart:
+		// Only the last part of a file may be this small, so it is refused before more is sent.
+		return 0, 0, fmt.Errorf("%w: the first block has %d bytes", errSmallBlocks, e.blockSize)
+	}
+	return index + 1, e.blockSize, nil
+}
+
+// takeBuffer waits for one of the uploadBuffers buffers of smallPart bytes. They are made when
+// first needed and used again, so the parts in memory never take more than the buffers do.
+func (s *server) takeBuffer() []byte {
+	s.buffers <- struct{}{}
+	select {
+	case buf := <-s.idle:
+		return buf
+	default:
+		return make([]byte, smallPart)
+	}
+}
+
+func (s *server) giveBuffer(buf []byte) {
+	s.idle <- buf[:smallPart]
+	<-s.buffers
+}
+
+// putPart sends size bytes of body to storage as parts of each bytes, numbered from first, and
+// records their ETags. Small parts are sent all at once. The one PUT of a whole file can be any
+// size, and is cut into as many small parts as it needs. The last block of a file is cut too: R2
+// refuses an upload whose last part is bigger than the others.
+func (s *server) putPart(ctx context.Context, e *entry, first int, each int64, body io.Reader, size int64) error {
+	if size < 0 {
+		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
+	}
+	if each != smallPart {
+		// One part that fits no buffer: it is streamed straight through.
+		etag, err := s.sendPart(ctx, e, first, body, size)
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.parts[first], e.sizes[first] = etag, size
+		e.mu.Unlock()
+		return nil
+	}
+	n := max(1, int((size+smallPart-1)/smallPart))
+	type sent struct {
+		part int
+		etag string
+		size int64
+		err  error
+	}
+	results := make(chan sent, n)
+	started := 0
+	var err error
+	for i := range n {
+		sz := min(smallPart, size-int64(i)*smallPart)
+		data := s.takeBuffer()[:sz]
+		if _, err = io.ReadFull(body, data); err != nil {
+			s.giveBuffer(data)
+			break
+		}
+		part := first + i
+		started++
+		go func() {
+			defer s.giveBuffer(data)
+			etag, err := s.sendPart(ctx, e, part, bytes.NewReader(data), sz)
+			results <- sent{part, etag, sz, err}
+		}()
+	}
+	got := make([]sent, 0, started)
+	for range started {
+		r := <-results
+		if err == nil {
+			err = r.err
+		}
+		got = append(got, r)
+	}
 	if err != nil {
 		return err
 	}
 	e.mu.Lock()
-	e.parts[part], e.sizes[part] = etag, size
+	for _, r := range got {
+		e.parts[r.part], e.sizes[r.part] = r.etag, r.size
+	}
 	e.mu.Unlock()
 	return nil
 }
@@ -489,7 +655,7 @@ func (s *server) sendPart(ctx context.Context, e *entry, part int, body io.Reade
 // addBlock collects one small block. Blocks must come in order.
 func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Reader, size int64) error {
 	// A block is held in memory until its part is full. BuildKit sends 1 MiB blocks, with their size.
-	if size < 0 || size > partSize {
+	if size < 0 || size > smallPart {
 		return fmt.Errorf("%w: a block of %d bytes", errUnsupported, size)
 	}
 	e.mu.Lock()
@@ -502,7 +668,7 @@ func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Read
 		before := e.buf.Len()
 		// A buffer that grows by itself ends up at twice a part. Past a quarter of a part it is
 		// given the room of one part and one block at once, and does not grow again.
-		if room := partSize + int(size); before > partSize/4 && e.buf.Cap() < room {
+		if room := smallPart + int(size); before > smallPart/4 && e.buf.Cap() < room {
 			e.buf.Grow(room - before)
 		}
 		if _, err := io.Copy(&e.buf, io.LimitReader(body, size)); err != nil {
@@ -515,36 +681,90 @@ func (s *server) addBlock(ctx context.Context, e *entry, index int, body io.Read
 	return s.flushFullParts(ctx, e)
 }
 
-// flushFullParts sends the collected blocks as parts of exactly partSize, and keeps the rest.
+// flushFullParts sends the collected blocks as parts of exactly smallPart, and keeps the rest.
 // Storage wants every part but the last to be the same size. The caller holds e.mu.
 func (s *server) flushFullParts(ctx context.Context, e *entry) error {
-	for e.buf.Len() >= partSize {
-		if err := s.flush(ctx, e, partSize); err != nil {
+	for e.buf.Len() >= smallPart {
+		if err := s.flush(ctx, e, smallPart); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// flush sends the first n collected bytes as the next part, trying up to 3 times. The caller holds e.mu.
-func (s *server) flush(ctx context.Context, e *entry, n int) error {
-	var etag string
-	var err error
-	for try := 1; try <= 3; try++ {
-		if etag, err = s.sendPart(ctx, e, e.nextPart, bytes.NewReader(e.buf.Bytes()[:n]), int64(n)); err == nil {
-			break
-		}
-		log.Logger().Warnf("transparent cache: part %d not stored, try %d: %v", e.nextPart, try, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
+// flush sends the first n collected bytes as the next part, in the background: it waits only for
+// room in memory, and for a place among the splitParts parts one upload sends at once. The
+// client's own retry of a block cannot send a part again, as its bytes have left the buffer, so
+// the part is tried partTries times, waiting longer each time. waitSent reports a part that
+// failed. The caller holds e.mu.
+func (s *server) flush(_ context.Context, e *entry, n int) error {
+	e.sentMu.Lock()
+	err := e.sendErr
+	e.sentMu.Unlock()
 	if err != nil {
 		return err
 	}
-	e.parts[e.nextPart], e.sizes[e.nextPart] = etag, int64(n)
+	if e.nextPart > maxBytes/smallPart {
+		return fmt.Errorf("%w: part %d of %d", errOverLimit, e.nextPart, maxBytes/smallPart)
+	}
+	e.sendSlots <- struct{}{}
+	data := s.takeBuffer()[:n]
+	copy(data, e.buf.Bytes())
+	part := e.nextPart
 	e.nextPart++
 	e.buf.Next(n)
+	e.sending.Add(1)
+	go func() {
+		defer e.sending.Done()
+		defer func() { <-e.sendSlots }()
+		defer s.giveBuffer(data)
+		var etag string
+		var err error
+		for try := 1; try <= partTries; try++ {
+			// The client's request may be over before the part is stored.
+			ctx, cancel := context.WithTimeout(context.Background(), partTimeout(n))
+			etag, err = s.sendPart(ctx, e, part, bytes.NewReader(data), int64(n))
+			cancel()
+			if err == nil {
+				break
+			}
+			log.Logger().Warnf("transparent cache: part %d not stored, try %d: %v", part, try, err)
+			if try < partTries {
+				time.Sleep(time.Duration(try) * partRetryWait)
+			}
+		}
+		e.sentMu.Lock()
+		defer e.sentMu.Unlock()
+		if err != nil {
+			e.sendErr = cmp.Or(e.sendErr, err)
+			return
+		}
+		if e.sentParts == nil {
+			e.sentParts, e.sentSizes = map[int]string{}, map[int]int64{}
+		}
+		e.sentParts[part], e.sentSizes[part] = etag, int64(n)
+	}()
+	return nil
+}
+
+// partTimeout is the longest one try of a part of n bytes may take: backendTimeout, and the time
+// the bytes take on a link as slow as 128 KiB a second.
+func partTimeout(n int) time.Duration {
+	return backendTimeout + time.Duration(n>>17)*time.Second
+}
+
+// waitSent waits for the parts that flush sends in the background, and records them. The caller
+// holds e.mu.
+func waitSent(e *entry) error {
+	e.sending.Wait()
+	e.sentMu.Lock()
+	defer e.sentMu.Unlock()
+	if e.sendErr != nil {
+		return e.sendErr
+	}
+	for part, etag := range e.sentParts {
+		e.parts[part], e.sizes[part] = etag, e.sentSizes[part]
+	}
 	return nil
 }
 
@@ -620,21 +840,35 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	if err == nil && e.buf.Len() > 0 {
 		err = s.flush(r.Context(), e, e.buf.Len())
 	}
+	if err == nil {
+		err = waitSent(e)
+	}
 	if err != nil {
 		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
 		return
 	}
 
-	// Commit only a whole file: parts 1 to n with none missing, and as many bytes as the client
-	// says the file has. A file that is cut short must never become a cache entry.
+	// Commit only a whole file: no part missing, and as many bytes as the client says the file
+	// has. A file that is cut short must never become a cache entry. Storage wants every part but
+	// the last to be the same size.
 	var parts []proxy.S3CompletedPart
 	var stored int64
-	for n := 1; n <= len(e.parts); n++ {
-		etag, ok := e.parts[n]
-		if !ok {
-			fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has no part %d", req.Key, n))
+	numbers := slices.Sorted(maps.Keys(e.parts))
+	for i, n := range numbers {
+		want := 1
+		if i > 0 {
+			prev := numbers[i-1]
+			want = prev + 1
+			if e.sizes[prev] != e.sizes[numbers[0]] {
+				fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has part %d of %d bytes before its last part", req.Key, prev, e.sizes[prev]))
+				return
+			}
+		}
+		if n != want {
+			fail(http.StatusPreconditionFailed, "failed_precondition", textIncomplete, dropIncomplete, fmt.Errorf("the upload for key %q has no part %d", req.Key, want))
 			return
 		}
+		etag := e.parts[n]
 		partNumber := int32(n)
 		parts = append(parts, proxy.S3CompletedPart{ETag: &etag, PartNumber: &partNumber})
 		stored += e.sizes[n]
