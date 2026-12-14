@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,9 @@ import (
 	"github.com/warpbuilds/warpbuild-agent/pkg/proxy"
 	"github.com/warpbuilds/warpbuild-agent/pkg/redact"
 )
+
+// textNoLookup is for the job log when a lookup is told to ask again.
+const textNoLookup = "WarpBuild cache: the cache service did not answer this lookup. Asking again."
 
 const (
 	// A download is fetched from storage in pieces of pieceSize, many at once. Storage is slow to
@@ -69,7 +73,15 @@ const (
 	// A try is probed only from a window of up to probeFrom pieces: a window that the speed
 	// opened further is on a link that carries it, and twice as many would be far too many.
 	probeFrom = 4
+	// lookupAgain is after how many seconds BuildKit asks again, see lookupPatience.
+	lookupAgain = "1"
 )
+
+// A lookup that backend-cache fails is not a miss. For BuildKit a miss on a layer that its index
+// names ends the build with "blob not found", so BuildKit is told to ask again, which it does
+// for a 429 only. That goes on for lookupPatience from the first failed lookup: after it the
+// answer is a miss again, so a build never waits long for a backend-cache that stays down.
+var lookupPatience = 30 * time.Second
 
 // vmMemory reads the VM's memory in bytes, 0 when it cannot be read.
 var vmMemory = func() uint64 {
@@ -127,9 +139,27 @@ func (s *server) getDownloadURL(w http.ResponseWriter, r *http.Request) {
 	}
 	lookup := proxy.GetCacheRequest{CacheKey: req.Key, CacheVersion: req.Version, RestoreKeys: req.RestoreKeys}
 	var res proxy.GetCacheResponse
-	err := s.callBackend(r.Context(), "/get", lookup, &res)
+	// A failed lookup is tried again like a save's calls, but all tries together get the time of
+	// one call, so a job waits no longer for a lookup than before.
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), backendTimeout)
+	defer cancel()
+	err := s.callBackendForSave(ctx, "/get", lookup, &res)
+	var backendErr *backendError
+	if err != nil && (!errors.As(err, &backendErr) || backendErr.status >= 500 || backendErr.status == http.StatusTooManyRequests) {
+		// backend-cache did not say that the key is not there. See lookupPatience.
+		s.lookupFailed.CompareAndSwap(0, began.UnixNano())
+		if isDocker(r) && time.Since(time.Unix(0, s.lookupFailed.Load())) < lookupPatience {
+			log.Logger().Warnf("transparent cache: lookup of key %q failed, BuildKit is told to ask again: %v", req.Key, err)
+			w.Header().Set("Retry-After", lookupAgain)
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "unavailable", "msg": textNoLookup, "message": textNoLookup})
+			return
+		}
+	} else {
+		s.lookupFailed.Store(0)
+	}
 	if err != nil || res.CacheEntry == nil || res.S3 == nil {
-		// backend-cache answers a miss with an error. Any other failure is also a miss for the job.
+		// backend-cache answers a miss with an error. A failure that stays is also a miss for the job.
 		log.Logger().Infof("transparent cache: miss for key %q: %v", req.Key, err)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "signed_download_url": "", "matched_key": ""})
 		return

@@ -170,7 +170,7 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 }
 
 // callBackendForSave calls backend-cache and tries again after an error that may pass: no answer,
-// or a failure on backend-cache's side. Lookups do not try again, so a job never waits for them.
+// or a failure on backend-cache's side. Lookups use it too, within the time of one call.
 func (s *server) callBackendForSave(ctx context.Context, path string, in, out any) error {
 	var err error
 	for try := 1; ; try++ {

@@ -780,6 +780,117 @@ func TestRestorePieceCutShort(t *testing.T) {
 	}
 }
 
+// lookup asks the server for a download address as userAgent. It returns the status, the
+// Retry-After header and the body.
+func lookup(t *testing.T, srvURL, userAgent string) (int, string, map[string]any) {
+	req, _ := http.NewRequest(http.MethodPost, srvURL+twirpPrefix+"GetCacheEntryDownloadURL", strings.NewReader(`{"key":"k","version":"v1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, resp.Header.Get("Retry-After"), out
+}
+
+// lookupBackend is a backend-cache whose n-th /get is answered by answer(n). It counts the calls.
+func lookupBackend(t *testing.T, answer func(n int32, w http.ResponseWriter)) (string, *atomic.Int32) {
+	wait := saveRetryWait
+	saveRetryWait = time.Millisecond
+	t.Cleanup(func() { saveRetryWait = wait })
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/cache/get", func(w http.ResponseWriter, r *http.Request) { answer(calls.Add(1), w) })
+	backend := httptest.NewServer(mux)
+	t.Cleanup(backend.Close)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: backend.URL}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &calls
+}
+
+func lookupMiss(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusNotFound)
+	fmt.Fprint(w, `{"sub_code":"NFE_001","message":"cache miss"}`)
+}
+
+func lookupHit(w http.ResponseWriter) {
+	json.NewEncoder(w).Encode(proxy.GetCacheResponse{
+		S3:         &proxy.S3GetCacheResponse{PreSignedURL: "http://storage.invalid/file"},
+		CacheEntry: &proxy.CacheEntry{CacheUserGivenKey: "k"},
+	})
+}
+
+// A key that is not there is a miss at once, for every client: backend-cache is asked one time.
+func TestLookupMissIsNotTriedAgain(t *testing.T) {
+	for _, client := range []string{"actions/cache", "buildkit/v0.26"} {
+		srv, calls := lookupBackend(t, func(_ int32, w http.ResponseWriter) { lookupMiss(w) })
+		status, _, res := lookup(t, srv, client)
+		if status != http.StatusOK || res["ok"] != false || calls.Load() != 1 {
+			t.Errorf("%s: status %d, answer %v after %d calls, want a miss after 1", client, status, res, calls.Load())
+		}
+	}
+}
+
+// backend-cache fails a lookup once. It is asked again, and the client gets its hit.
+func TestLookupTriedAgainAfterAFailure(t *testing.T) {
+	srv, calls := lookupBackend(t, func(n int32, w http.ResponseWriter) {
+		if n == 1 {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		lookupHit(w)
+	})
+	status, _, res := lookup(t, srv, "actions/cache")
+	if status != http.StatusOK || res["ok"] != true || calls.Load() != 2 {
+		t.Errorf("status %d, answer %v after %d calls, want a hit after 2", status, res, calls.Load())
+	}
+}
+
+// backend-cache keeps failing. BuildKit, which ends the build on a miss of a layer, is told to
+// ask again. When the failures go on past lookupPatience it gets a miss, as before. When
+// backend-cache is back, the patience starts anew.
+func TestLookupFailureTellsBuildKitToAskAgain(t *testing.T) {
+	patience := lookupPatience
+	t.Cleanup(func() { lookupPatience = patience })
+	var up atomic.Bool
+	srv, calls := lookupBackend(t, func(_ int32, w http.ResponseWriter) {
+		if up.Load() {
+			lookupHit(w)
+			return
+		}
+		http.Error(w, "down", http.StatusBadGateway)
+	})
+	status, again, _ := lookup(t, srv, "buildkit/v0.26")
+	if status != http.StatusTooManyRequests || again != lookupAgain || calls.Load() != saveTries {
+		t.Errorf("status %d, Retry-After %q after %d calls, want 429 and %q after %d", status, again, calls.Load(), lookupAgain, saveTries)
+	}
+	lookupPatience = 0
+	if status, _, res := lookup(t, srv, "buildkit/v0.26"); status != http.StatusOK || res["ok"] != false {
+		t.Errorf("past the patience: status %d, answer %v, want a miss", status, res)
+	}
+	lookupPatience = patience
+	up.Store(true)
+	if status, _, res := lookup(t, srv, "buildkit/v0.26"); status != http.StatusOK || res["ok"] != true {
+		t.Errorf("backend-cache is back: status %d, answer %v, want a hit", status, res)
+	}
+	up.Store(false)
+	if status, _, _ := lookup(t, srv, "buildkit/v0.26"); status != http.StatusTooManyRequests {
+		t.Errorf("a new failure: status %d, want 429", status)
+	}
+}
+
+// backend-cache keeps failing. actions/cache gets a miss and the job goes on.
+func TestLookupFailureIsAMissForActionsCache(t *testing.T) {
+	srv, calls := lookupBackend(t, func(_ int32, w http.ResponseWriter) { http.Error(w, "down", http.StatusInternalServerError) })
+	status, _, res := lookup(t, srv, "actions/cache")
+	if status != http.StatusOK || res["ok"] != false || calls.Load() != saveTries {
+		t.Errorf("status %d, answer %v after %d calls, want a miss after %d", status, res, calls.Load(), saveTries)
+	}
+}
+
 // smallVM makes the servers of a test run as on a VM of 2 GB, which has 8 places. The test's
 // files can then be small.
 func smallVM(t *testing.T) {
