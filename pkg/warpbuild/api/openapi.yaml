@@ -245,6 +245,11 @@ paths:
         required: true
         schema:
           type: string
+      - description: The guest reports Warpdrive preparation on each allocation poll.
+        in: header
+        name: X-Warpdrive-Guest
+        schema:
+          type: string
       responses:
         "200":
           content:
@@ -1094,9 +1099,14 @@ components:
           type: string
         runner_instance:
           $ref: '#/components/schemas/commons.RunnerInstance'
+        warpdrive_paths:
+          items:
+            type: string
+          type: array
         status:
           enum:
           - unassigned
+          - preparing
           - assigned
           - invalidated
           type: string

@@ -659,11 +659,18 @@ type ApiGetRunnerInstanceAllocationDetailsRequest struct {
 	ApiService V1RunnerInstanceAPI
 	id string
 	xPOLLINGSECRET *string
+	xWarpdriveGuest *string
 }
 
 // polling secret for validation
 func (r ApiGetRunnerInstanceAllocationDetailsRequest) XPOLLINGSECRET(xPOLLINGSECRET string) ApiGetRunnerInstanceAllocationDetailsRequest {
 	r.xPOLLINGSECRET = &xPOLLINGSECRET
+	return r
+}
+
+// The guest reports Warpdrive preparation on each allocation poll.
+func (r ApiGetRunnerInstanceAllocationDetailsRequest) XWarpdriveGuest(xWarpdriveGuest string) ApiGetRunnerInstanceAllocationDetailsRequest {
+	r.xWarpdriveGuest = &xWarpdriveGuest
 	return r
 }
 
@@ -729,6 +736,9 @@ func (a *V1RunnerInstanceAPIService) GetRunnerInstanceAllocationDetailsExecute(r
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
 	parameterAddToHeaderOrQuery(localVarHeaderParams, "X-POLLING-SECRET", r.xPOLLINGSECRET, "")
+	if r.xWarpdriveGuest != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-Warpdrive-Guest", r.xWarpdriveGuest, "")
+	}
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

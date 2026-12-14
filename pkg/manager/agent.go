@@ -24,6 +24,7 @@ type IAgent interface {
 }
 
 type AgentOptions struct {
+	WarmWarpdrive bool `json:"warm_warpdrive,omitzero"`
 	// ID is the warpbuild assigned id.
 	ID               string `json:"id"`
 	PollingSecret    string `json:"polling_secret"`
@@ -123,7 +124,9 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 		return fmt.Errorf("exit file location is required")
 	}
 
+	drive := detectWarpdrive(a.opts.WarmWarpdrive, warpdriveHelper())
 	ticker := time.NewTicker(Interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
@@ -137,10 +140,13 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 			log.Logger().Infof("host url: %s", a.hostURL)
 			log.Logger().Infof("checking for runner instance allocation details for %s", a.id)
 
-			allocationDetails, resp, err := a.client.V1RunnerInstanceAPI.
+			request := a.client.V1RunnerInstanceAPI.
 				GetRunnerInstanceAllocationDetails(ctx, a.id).
-				XPOLLINGSECRET(a.pollingSecret).
-				Execute()
+				XPOLLINGSECRET(a.pollingSecret)
+			if drive.state != "" {
+				request = request.XWarpdriveGuest(drive.state)
+			}
+			allocationDetails, resp, err := request.Execute()
 			if err != nil {
 				// get url from resp
 				log.Logger().Errorf("failed to get runner instance allocation details: %v", err)
@@ -153,7 +159,10 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				continue
 			}
 
-			// TODO: verify the correct status
+			if drive.wait(ctx, allocationDetails, mountWarpdrive) {
+				continue
+			}
+
 			if allocationDetails.Status == nil || *allocationDetails.Status != "assigned" {
 				status := "<nil>"
 				if allocationDetails.Status != nil {

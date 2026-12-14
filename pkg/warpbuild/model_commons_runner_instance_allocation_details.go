@@ -20,6 +20,7 @@ var _ MappedNullable = &CommonsRunnerInstanceAllocationDetails{}
 
 // CommonsRunnerInstanceAllocationDetails struct for CommonsRunnerInstanceAllocationDetails
 type CommonsRunnerInstanceAllocationDetails struct {
+	WarpdrivePaths []string `json:"warpdrive_paths,omitempty"`
 	GhRunnerApplicationDetails *CommonsGithubRunnerApplicationDetails `json:"gh_runner_application_details,omitempty"`
 	RunnerApplication *string `json:"runner_application,omitempty"`
 	RunnerInstance *CommonsRunnerInstance `json:"runner_instance,omitempty"`
@@ -316,6 +317,9 @@ func (o CommonsRunnerInstanceAllocationDetails) MarshalJSON() ([]byte, error) {
 
 func (o CommonsRunnerInstanceAllocationDetails) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	if !IsNil(o.WarpdrivePaths) {
+		toSerialize["warpdrive_paths"] = o.WarpdrivePaths
+	}
 	if !IsNil(o.GhRunnerApplicationDetails) {
 		toSerialize["gh_runner_application_details"] = o.GhRunnerApplicationDetails
 	}
@@ -362,6 +366,7 @@ func (o *CommonsRunnerInstanceAllocationDetails) UnmarshalJSON(bytes []byte) (er
 	additionalProperties := make(map[string]interface{})
 
 	if err = json.Unmarshal(bytes, &additionalProperties); err == nil {
+		delete(additionalProperties, "warpdrive_paths")
 		delete(additionalProperties, "gh_runner_application_details")
 		delete(additionalProperties, "runner_application")
 		delete(additionalProperties, "runner_instance")
