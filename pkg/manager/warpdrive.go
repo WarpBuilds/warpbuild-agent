@@ -64,11 +64,7 @@ func (d *warpdriveGuest) wait(ctx context.Context, allocation *warpbuild.Commons
 	if d.state == driveFailed {
 		return true
 	}
-	if allocation.GetStatus() != "preparing" {
-		if len(allocation.WarpdrivePaths) != 0 {
-			d.state = driveFailed
-			return true
-		}
+	if allocation.WarpdrivePaths == nil {
 		if d.state == driveAvailable && allocation.GetStatus() == "assigned" {
 			d.state = ""
 		}
@@ -76,9 +72,11 @@ func (d *warpdriveGuest) wait(ctx context.Context, allocation *warpbuild.Commons
 	}
 	paths := allocation.WarpdrivePaths
 	switch {
+	case allocation.GetStatus() != "unassigned" || len(paths) == 0:
+		d.state = driveFailed
 	case d.state == driveReady && slices.Equal(d.paths, paths):
 		// Retry of an acknowledgment that did not reach the controller.
-	case d.state != driveAvailable || len(paths) == 0:
+	case d.state != driveAvailable:
 		d.state = driveFailed
 	default:
 		if err := mount(ctx, paths); err != nil {

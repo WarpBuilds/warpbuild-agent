@@ -53,7 +53,7 @@ func TestWarpdriveAllocationPoll(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Header.Get("X-Warpdrive-Guest") {
 		case "available":
-			fmt.Fprint(w, `{"status":"preparing","warpdrive_paths":["/cache/tool a","/home/runner/build"]}`)
+			fmt.Fprint(w, `{"status":"unassigned","warpdrive_paths":["/cache/tool a","/home/runner/build"]}`)
 		case "ready":
 			fmt.Fprint(w, `{"status":"assigned"}`)
 		default:
@@ -78,6 +78,9 @@ func TestWarpdriveAllocationPoll(t *testing.T) {
 		got = append(got, paths...)
 		return nil
 	}
+	if d.wait(t.Context(), &warpbuild.CommonsRunnerInstanceAllocationDetails{Status: new("unassigned")}, mount) || d.state != driveAvailable || len(got) != 0 {
+		t.Fatal("ordinary polling changed guest state")
+	}
 	request := poll()
 	if !d.wait(t.Context(), request, mount) || d.state != driveReady {
 		t.Fatalf("preparation state %q", d.state)
@@ -97,11 +100,11 @@ func TestWarpdriveRejectsFailedAndContradictoryAllocations(t *testing.T) {
 		paths         []string
 		calls         int
 	}{
-		"helper failed":                   {driveAvailable, "preparing", paths, 1},
-		"paths missing":                   {driveAvailable, "preparing", nil, 0},
-		"not supported":                   {"", "preparing", paths, 0},
+		"helper failed":                   {driveAvailable, "unassigned", paths, 1},
+		"empty paths":                     {driveAvailable, "unassigned", []string{}, 0},
+		"not supported":                   {"", "unassigned", paths, 0},
 		"assignment with unmounted paths": {driveAvailable, "assigned", paths, 0},
-		"different second request":        {driveReady, "preparing", paths, 0},
+		"different second request":        {driveReady, "unassigned", paths, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := warpdriveGuest{state: tc.state, paths: []string{"/other"}}

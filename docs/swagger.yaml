@@ -1180,7 +1180,6 @@ definitions:
       status:
         enum:
         - unassigned
-        - preparing
         - assigned
         - invalidated
         type: string

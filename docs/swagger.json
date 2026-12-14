@@ -5505,7 +5505,6 @@
                     "type": "string",
                     "enum": [
                         "unassigned",
-                        "preparing",
                         "assigned",
                         "invalidated"
                     ]
