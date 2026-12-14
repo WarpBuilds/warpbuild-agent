@@ -1,9 +1,11 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +41,7 @@ func detectWarpdrive(enabled bool, helper string) warpdriveGuest {
 	// The helper creates this directory before it changes any mounts. An
 	// agent restart partway through preparation must retire the VM.
 	if _, err := os.Lstat(helper + ".attempt"); !errors.Is(err, os.ErrNotExist) {
+		log.Logger().Errorf("Warpdrive preparation failed: the agent restarted after the helper started")
 		return warpdriveGuest{state: driveFailed}
 	}
 	file, err := os.Lstat(helper)
@@ -64,10 +67,12 @@ func (d *warpdriveGuest) wait(ctx context.Context, allocation *warpbuild.Commons
 	paths := allocation.WarpdrivePaths
 	switch {
 	case allocation.GetStatus() != "unassigned" || len(paths) == 0:
+		log.Logger().Errorf("Warpdrive preparation failed: the controller sent status %q with %d paths", allocation.GetStatus(), len(paths))
 		d.state = driveFailed
 	case d.state == driveReady && slices.Equal(d.paths, paths):
 		// Retry of an acknowledgment that did not reach the controller.
 	case d.state != driveAvailable:
+		log.Logger().Errorf("Warpdrive preparation failed: paths arrived in guest state %q", d.state)
 		d.state = driveFailed
 	default:
 		if err := mount(ctx, paths); err != nil {
@@ -88,7 +93,29 @@ func mountWarpdrive(ctx context.Context, paths []string) error {
 	if err != nil {
 		return err
 	}
-	return cmd.Run()
+	start := time.Now()
+	if err := helperResult(ctx, cmd); err != nil {
+		return fmt.Errorf("%w after %s", err, time.Since(start).Round(time.Millisecond))
+	}
+	log.Logger().Infof("Warpdrive: mounted %d paths in %s", len(paths), time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// helperResult keeps the end of the helper's output in the error. The controller replaces the VM after a failure, so
+// the agent's log is the only place where the helper's reason stays.
+func helperResult(ctx context.Context, cmd *exec.Cmd) error {
+	out, err := cmd.CombinedOutput()
+	// A helper that passed has passed, also when a process it started still holds its output open.
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		return nil
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if len(out) > 4096 {
+		out = out[len(out)-4096:]
+	}
+	return fmt.Errorf("%w: %s", err, bytes.TrimSpace(out))
 }
 
 func warpdriveCommand(ctx context.Context, paths []string) (*exec.Cmd, error) {

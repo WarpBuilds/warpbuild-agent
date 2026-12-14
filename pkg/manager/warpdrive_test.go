@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
 )
@@ -154,6 +157,26 @@ func TestWarpdriveCommand(t *testing.T) {
 	for _, bad := range [][]string{nil, {""}, {"/"}, {"cache"}, {"/cache", "/a/../b"}, {"/a\nb"}} {
 		if _, err := warpdriveCommand(t.Context(), bad); err == nil {
 			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestWarpdriveHelperFailureKeepsItsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	held := exec.CommandContext(t.Context(), "/bin/sh", "-c", "sleep 5 &")
+	held.WaitDelay = 100 * time.Millisecond
+	if err := helperResult(t.Context(), held); err != nil {
+		t.Fatalf("a helper that passed and left a process with its output open failed: %v", err)
+	}
+	err := helperResult(t.Context(), exec.CommandContext(t.Context(), "/bin/sh", "-c", "echo A program has /cache open; echo detail >&2; exit 3"))
+	if err == nil {
+		t.Fatal("a failed helper returned no error")
+	}
+	for _, want := range []string{"exit status 3", "A program has /cache open", "detail"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
 		}
 	}
 }
