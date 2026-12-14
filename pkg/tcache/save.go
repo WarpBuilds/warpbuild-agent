@@ -96,6 +96,12 @@ type entry struct {
 	sendErr   error
 	sentParts map[int]string
 	sentSizes map[int]int64
+	// spooled is the blocks of actions/cache that were written to disk and go to storage from
+	// there, by the number of their first part. Guarded by sentMu.
+	spooled map[int]spooledBlock
+	// committing is set while a save that was answered early is committed in the background. A
+	// new save never sweeps it away.
+	committing atomic.Bool
 
 	// sendSlots limits the parts of this upload that flush sends in the background at once, so
 	// one Docker save does not take every buffer.
@@ -331,18 +337,22 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 	// exists: the first upload stores it.
 	if id, running := s.entryIDs.Load(entryKey(req.Key, req.Version)); running {
 		v, ok := s.entries.Load(id)
-		if ok && time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter {
+		if ok && (v.(*entry).committing.Load() || time.Since(time.Unix(0, v.(*entry).active.Load())) < uploadIdleAfter) {
 			twirpError(w, r, http.StatusConflict, "already_exists", "an upload for this key is already running", fmt.Errorf("an upload for key %q is already running", req.Key))
 			return
 		}
 		// The earlier upload was given up. Its parts are left to storage's own clean-up.
+		if ok {
+			s.removeSpooled(v.(*entry))
+		}
 		s.entries.Delete(id)
 		s.entryIDs.Delete(entryKey(req.Key, req.Version))
 	}
 	// An upload that its client gave up long ago still holds the blocks it had collected, up to
 	// one part of them. Each new save drops those, so a job with many saves does not pile them up.
 	s.entries.Range(func(id, v any) bool {
-		if e := v.(*entry); time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
+		if e := v.(*entry); !e.committing.Load() && time.Since(time.Unix(0, e.active.Load())) > 5*uploadIdleAfter {
+			s.removeSpooled(e)
 			s.entries.Delete(id)
 			s.entryIDs.CompareAndDelete(entryKey(e.key, e.version), id)
 		}
@@ -436,7 +446,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		if err = s.flushFullParts(r.Context(), e); err == nil && e.buf.Len() > 0 {
 			err = s.flush(r.Context(), e, e.buf.Len())
 		}
-		if err == nil {
+		if err == nil && !e.isSpooled() {
 			err = waitSent(e)
 		}
 		e.complete = err == nil
@@ -448,14 +458,15 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err != nil:
 		case len(blockID) == 48:
-			// actions/cache: 36-char uuid + 12-digit index. Big blocks, many at once.
+			// actions/cache: 36-char uuid + 12-digit index. Big blocks, many at once: each block
+			// is written to disk and sent from there (see spool.go), or sent directly.
 			var index, first int
 			var each int64
 			if index, err = strconv.Atoi(string(blockID[36:])); err == nil {
 				first, each, err = e.layout(r.Context(), index, r.ContentLength)
 			}
 			if err == nil {
-				err = s.putPart(r.Context(), e, first, each, r.Body, r.ContentLength)
+				err = s.putOrSpool(r.Context(), e, first, each, r.Body, r.ContentLength)
 			}
 		case len(blockID) == 64:
 			// BuildKit: index is big-endian at bytes 16-19.
@@ -467,7 +478,7 @@ func (s *server) upload(w http.ResponseWriter, r *http.Request) {
 		// The whole file in one PUT.
 		if r.ContentLength > maxBytes {
 			err = fmt.Errorf("%w: a file of %d bytes", errOverLimit, r.ContentLength)
-		} else if err = s.putPart(r.Context(), e, 1, smallPart, r.Body, r.ContentLength); err == nil {
+		} else if err = s.putOrSpool(r.Context(), e, 1, smallPart, r.Body, r.ContentLength); err == nil {
 			e.mu.Lock()
 			e.complete = true
 			e.mu.Unlock()
@@ -713,17 +724,26 @@ func (s *server) flush(_ context.Context, e *entry, n int) error {
 	part := e.nextPart
 	e.nextPart++
 	e.buf.Next(n)
+	s.sendLater(e, part, bytes.NewReader(data), n, func() {
+		s.giveBuffer(data)
+		<-e.sendSlots
+	})
+	return nil
+}
+
+// sendLater sends the n bytes of body to storage as one part, in the background, and records it
+// for waitSent. done is called when the part is sent, to give back what the caller took for it.
+func (s *server) sendLater(e *entry, part int, body io.ReaderAt, n int, done func()) {
 	e.sending.Add(1)
 	go func() {
 		defer e.sending.Done()
-		defer func() { <-e.sendSlots }()
-		defer s.giveBuffer(data)
+		defer done()
 		var etag string
 		var err error
 		for try := 1; try <= partTries; try++ {
 			// The client's request may be over before the part is stored.
 			ctx, cancel := context.WithTimeout(context.Background(), partTimeout(n))
-			etag, err = s.sendPart(ctx, e, part, bytes.NewReader(data), int64(n))
+			etag, err = s.sendPart(ctx, e, part, io.NewSectionReader(body, 0, int64(n)), int64(n))
 			cancel()
 			if err == nil {
 				break
@@ -744,7 +764,6 @@ func (s *server) flush(_ context.Context, e *entry, n int) error {
 		}
 		e.sentParts[part], e.sentSizes[part] = etag, int64(n)
 	}()
-	return nil
 }
 
 // partTimeout is the longest one try of a part of n bytes may take: backendTimeout, and the time
@@ -799,9 +818,20 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := v.(*entry)
+	// A second finalize of a save that was answered early, and is being committed in the
+	// background, gets the same answer. Nothing is committed twice.
+	if e.committing.Load() {
+		finalized(w, s.saved.Load())
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// The same for a finalize that waited here while the first one ended the upload.
+	if _, running := s.entries.Load(id); e.committing.Load() || !running {
+		finalized(w, s.saved.Load())
+		return
+	}
 	e.active.Store(time.Now().UnixNano())
 	defer func() { e.active.Store(time.Now().UnixNano()) }()
 
@@ -840,10 +870,31 @@ func (s *server) finalizeEntry(w http.ResponseWriter, r *http.Request) {
 	if err == nil && e.buf.Len() > 0 {
 		err = s.flush(r.Context(), e, e.buf.Len())
 	}
-	if err == nil {
-		err = waitSent(e)
-	}
 	if err != nil {
+		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
+		return
+	}
+	if e.isSpooled() {
+		s.finishInBackground(w, r, e, req, id)
+		return
+	}
+	s.commitLocked(w, r, e, req, id)
+}
+
+// commitLocked waits for the parts in the background and commits the entry at backend-cache. The
+// caller holds e.mu.
+func (s *server) commitLocked(w http.ResponseWriter, r *http.Request, e *entry, req twirpRequest, id any) {
+	fail := func(status int, code, text, reason string, err error) {
+		if !e.docker {
+			twirpError(w, r, status, code, text, err)
+			return
+		}
+		s.dropLocked(e, reason, err)
+		s.entries.Delete(id)
+		s.entryIDs.CompareAndDelete(entryKey(req.Key, req.Version), id)
+		finalized(w, s.saved.Add(1))
+	}
+	if err := waitSent(e); err != nil {
 		fail(http.StatusInternalServerError, "internal", textRefused, dropRefused, err)
 		return
 	}

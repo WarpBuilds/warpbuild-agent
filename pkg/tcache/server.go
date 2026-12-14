@@ -32,6 +32,10 @@ import (
 // ForwardOnlyEnv is set by the agent for a server it starts in forward-only mode.
 const ForwardOnlyEnv = "WARPBUILD_TRANSPARENT_CACHE_FORWARD_ONLY"
 
+// EarlySavesEnv is set by the agent when the job's last hook waits for saves still going to
+// storage. Only then are saves answered before storage has them. See spool.go.
+const EarlySavesEnv = "WARPBUILD_TRANSPARENT_CACHE_EARLY_SAVES"
+
 type Options struct {
 	Port int
 	// CacheBackendHost and AuthToken are used to call backend-cache.
@@ -53,7 +57,16 @@ type Options struct {
 	GitHubURLFile string
 	// DropsFile is where Docker cache saves that were given up are noted. See drops.
 	DropsFile string
+	// SpoolDir is where saves wait on disk for storage. With none, every save is answered only
+	// when storage has it. Start sets it when EarlySaves is on.
+	SpoolDir string
+	// EarlySaves is on when the job's last hook waits for the saves. See EarlySavesEnv.
+	EarlySaves bool
 }
+
+// WaitSavesPath is where the agent asks the server, at the end of the job, to wait for the saves
+// that are still going to storage.
+const WaitSavesPath = "/_warpbuild/wait-saves"
 
 // GitHubURLFileEnv is set by the agent for the server: the file for Options.GitHubURLFile.
 const GitHubURLFileEnv = "WARPBUILD_TRANSPARENT_CACHE_GITHUB_URL_FILE"
@@ -67,7 +80,13 @@ type server struct {
 	saved    atomic.Int64
 	drops    *drops
 
-	downloads sync.Map      // download id -> signed storage URL
+	downloads sync.Map // download id -> signed storage URL
+	// Saves answered before they are in storage: see spool.go.
+	copies    sync.Map      // key + version -> *localCopy
+	kept      atomic.Int64  // bytes in copies
+	pending   atomic.Int64  // saves still going to storage
+	notSaved  atomic.Int64  // saves that failed after they were answered
+	noSpool   atomic.Bool   // set after such a failure: later saves are answered when storage has them
 	slots     chan struct{} // see downloadSlots
 	budget    chan struct{} // see downloadBudget
 	buffers   chan struct{} // see uploadBuffers
@@ -167,6 +186,8 @@ func newHandler(opts Options) http.Handler {
 
 	s := &server{opts: opts, client: &http.Client{Transport: transport}, slots: make(chan struct{}, downloadSlots), buffers: make(chan struct{}, uploadBuffers), idle: make(chan []byte, uploadBuffers), budget: make(chan struct{}, downloadBudget), drops: newDrops(opts.DropsFile)}
 
+	s.notSaved.Store(lostSaves(opts.SpoolDir))
+
 	if u, err := url.Parse(opts.GitHubResultsURL); err == nil && u.Host != "" {
 		s.backupURL = u
 	}
@@ -185,7 +206,15 @@ func newHandler(opts Options) http.Handler {
 	// The agent asks this to see that the server still answers.
 	mux.HandleFunc("GET /_warpbuild/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
 	if opts.ForwardOnly {
-		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, _ *http.Request) {
+		// No save went through this server, so there is none to wait for. The saves that a
+		// server before it answered early and did not store are reported as failed.
+		mux.HandleFunc("POST "+WaitSavesPath, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, "pending=0 failed=%d\n", s.notSaved.Load())
+		})
+		mux.HandleFunc("POST /_warpbuild/ready", func(w http.ResponseWriter, r *http.Request) {
+			if caller, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && caller.Addr().Unmap().IsLoopback() {
+				s.newJob()
+			}
 			http.Error(w, "the cache server only forwards to GitHub", http.StatusServiceUnavailable)
 		})
 		mux.HandleFunc("/", s.forward)
@@ -205,6 +234,7 @@ func newHandler(opts Options) http.Handler {
 		}
 	}
 	mux.HandleFunc("POST /_warpbuild/ready", s.ready)
+	mux.HandleFunc("POST "+WaitSavesPath, s.waitSaves)
 	mux.HandleFunc("POST "+twirpPrefix+"CreateCacheEntry", jsonOnly(s.createEntry))
 	mux.HandleFunc("POST "+twirpPrefix+"FinalizeCacheEntryUpload", jsonOnly(s.finalizeEntry))
 	mux.HandleFunc("PUT /devstoreaccount1/upload/{id}", s.upload)
@@ -220,6 +250,10 @@ const memoryLimit = 768 << 20
 
 func Start(ctx context.Context, opts Options) error {
 	debug.SetMemoryLimit(memoryLimit)
+	// A forward-only server writes no saves to disk. It reads the notes of early answers there.
+	if opts.SpoolDir == "" && opts.EarlySaves {
+		opts.SpoolDir = spoolDirFor(SpoolDir())
+	}
 	srv := &http.Server{Addr: net.JoinHostPort(ListenHost(), strconv.Itoa(opts.Port)), Handler: guard(newHandler(opts)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -253,6 +287,7 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body must be GitHub's results URL", http.StatusBadRequest)
 		return
 	}
+	s.newJob()
 	// A lookup for a key that does not exist: a miss means backend-cache is up and knows this runner.
 	var res proxy.GetCacheResponse
 	trace := &readyTrace{start: time.Now()}
