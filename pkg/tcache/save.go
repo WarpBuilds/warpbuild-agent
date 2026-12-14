@@ -47,10 +47,11 @@ const (
 	// for maxBytes in parts of minPart.
 	maxBytes = maxParts * partSize
 	maxLinks = maxBytes / minPart
-	// backendTimeout is the longest one call to backend-cache may take.
-	backendTimeout = 30 * time.Second
 	// saveTries is how many times a save asks backend-cache before it gives up.
 	saveTries = 3
+	// After a call to backend-cache gets no answer in backendTimeout, the next calls for
+	// backendDownFor are not made: each would hold its cache step as long again.
+	backendDownFor = time.Minute
 
 	// backend-cache's code for "cache entry already exists".
 	duplicateRequestCode = "FVE_002"
@@ -63,6 +64,9 @@ const (
 const partTries = 5
 
 var partRetryWait = time.Second
+
+// backendTimeout is the longest one call to backend-cache may take.
+var backendTimeout = 30 * time.Second
 
 // saveRetryWait is the wait before the second try of a save's call to backend-cache. Each try
 // after it waits longer.
@@ -132,6 +136,10 @@ type readyCheckKey struct{}
 
 // callBackend calls backend-cache the same way pkg/proxy does.
 func (s *server) callBackend(ctx context.Context, path string, in, out any) error {
+	readyCheck := ctx.Value(readyCheckKey{}) != nil
+	if !readyCheck && time.Now().UnixNano() < s.backendDown.Load() {
+		return errBackendDown
+	}
 	body, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -140,6 +148,7 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	if err != nil {
 		return err
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, backendTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
@@ -150,14 +159,20 @@ func (s *server) callBackend(ctx context.Context, path string, in, out any) erro
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.opts.AuthToken)
 	req.Header.Set(clientHeader, "1")
-	if ctx.Value(readyCheckKey{}) != nil {
+	if readyCheck {
 		req.Header.Set(clientHeader, "ready-check")
 	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		// Only a call that waited its whole time: a refused or dropped connection fails at once
+		// and is tried again, and a client that went away is not backend-cache.
+		if ctx.Err() == context.DeadlineExceeded && !errors.Is(caller.Err(), context.Canceled) {
+			s.backendDown.Store(time.Now().Add(backendDownFor).UnixNano())
+		}
 		return err
 	}
+	s.backendDown.Store(0)
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -176,7 +191,7 @@ func (s *server) callBackendForSave(ctx context.Context, path string, in, out an
 	for try := 1; ; try++ {
 		err = s.callBackend(ctx, path, in, out)
 		var backendErr *backendError
-		if err == nil || try == saveTries || ctx.Err() != nil || (errors.As(err, &backendErr) && backendErr.status < 500) {
+		if err == nil || try == saveTries || ctx.Err() != nil || time.Now().UnixNano() < s.backendDown.Load() || (errors.As(err, &backendErr) && backendErr.status < 500) {
 			return err
 		}
 		log.Logger().Warnf("transparent cache: backend-cache %s failed, try %d: %v", path, try, err)
@@ -186,6 +201,16 @@ func (s *server) callBackendForSave(ctx context.Context, path string, in, out an
 			return err
 		}
 	}
+}
+
+// errBackendDown is the error of a call that is not made, see backendDownFor.
+var errBackendDown = errors.New("backend-cache did not answer a moment ago")
+
+// notSaved tells actions/cache that its save failed. An answer of 500 would make it ask 5 times,
+// each time after the server's own tries; ok:false ends the step with a warning.
+func notSaved(w http.ResponseWriter, err error) {
+	log.Logger().Errorf("transparent cache: internal: %v", err)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": textNotSaved})
 }
 
 // backendError is a reply from backend-cache with a failure status.
@@ -441,7 +466,7 @@ func (s *server) createEntry(w http.ResponseWriter, r *http.Request) {
 			s.startDropped(w, r, req, dropNoAnswer, err)
 			return
 		}
-		twirpError(w, r, http.StatusInternalServerError, "internal", textNotSaved, err)
+		notSaved(w, err)
 		return
 	}
 	if res.S3 == nil || len(res.S3.PreSignedURLs) == 0 {
@@ -998,7 +1023,11 @@ func (s *server) commitLocked(w http.ResponseWriter, r *http.Request, e *entry, 
 		Parts:        parts,
 		VCSType:      "github",
 	}, &res); err != nil {
-		fail(http.StatusInternalServerError, "internal", textNotSaved, dropNoAnswer, err)
+		if !e.docker {
+			notSaved(w, err)
+			return
+		}
+		fail(0, "", "", dropNoAnswer, err)
 		return
 	}
 

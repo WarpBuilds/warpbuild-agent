@@ -92,6 +92,8 @@ type server struct {
 	downloads sync.Map // download id -> signed storage URL
 	// lookupFailed is when lookups began to fail at backend-cache, 0 while they work. See lookupPatience.
 	lookupFailed atomic.Int64
+	// backendDown is until when calls to backend-cache are not made, in nanoseconds. See backendDownFor.
+	backendDown atomic.Int64
 	// Saves answered before they are in storage: see spool.go.
 	copies    sync.Map      // key + version -> *localCopy
 	kept      atomic.Int64  // bytes in copies

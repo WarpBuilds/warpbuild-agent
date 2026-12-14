@@ -759,3 +759,73 @@ func TestLookupRefusedWhenTheTokenMayNotRead(t *testing.T) {
 		t.Fatalf("the cache service was asked %d times, want 3", n)
 	}
 }
+
+// backend-cache takes calls and never answers. The save waits for one call, not 3 calls by the
+// server and 5 by the client: it ends with ok:false. For a minute the next calls are not made, so
+// the job's other cache steps end at once; after that backend-cache is asked again.
+func TestBackendThatDoesNotAnswerIsNotAskedAgainForAMinute(t *testing.T) {
+	timeout := backendTimeout
+	backendTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { backendTimeout = timeout })
+	var calls atomic.Int32
+	hang := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(backend.Close)
+	t.Cleanup(func() { close(hang) })
+	s, handler := newServer(Options{CacheBackendHost: backend.URL, AuthToken: "token"})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	began := time.Now()
+	status, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	if status != http.StatusOK || res["ok"] != false || res["message"] != textNotSaved {
+		t.Fatalf("create: status %d, %v", status, res)
+	}
+	if _, res := twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v1"}`); res["ok"] != false {
+		t.Fatalf("lookup: %v", res)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("backend-cache was asked %d times, want 1", n)
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("the save and the lookup took %v, want about one call's time", took)
+	}
+
+	// A minute later.
+	s.backendDown.Store(0)
+	twirp(t, srv.URL, "GetCacheEntryDownloadURL", `{"key":"k1","version":"v1"}`)
+	if n := calls.Load(); n < 2 {
+		t.Errorf("backend-cache was not asked again after the pause")
+	}
+}
+
+// A connection that backend-cache drops once is not taken as backend-cache being down: the save
+// is tried again at once and succeeds.
+func TestDroppedConnectionToBackendIsTriedAgain(t *testing.T) {
+	wait := saveRetryWait
+	saveRetryWait = time.Millisecond
+	t.Cleanup(func() { saveRetryWait = wait })
+	backend := newFakeBackend(t)
+	var dropped atomic.Bool
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dropped.CompareAndSwap(false, true) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
+		backend.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	srv := httptest.NewServer(newHandler(Options{CacheBackendHost: front.URL, AuthToken: "token"}))
+	t.Cleanup(srv.Close)
+
+	if status, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`); status != http.StatusOK || res["ok"] != true {
+		t.Fatalf("create after one dropped connection: status %d, %v", status, res)
+	}
+}
