@@ -829,3 +829,25 @@ func TestDroppedConnectionToBackendIsTriedAgain(t *testing.T) {
 		t.Fatalf("create after one dropped connection: status %d, %v", status, res)
 	}
 }
+
+// The upload buffers go back to the VM once no save needs them, not at the end of the job.
+func TestUploadBuffersGoBackWhenIdle(t *testing.T) {
+	old := idleFree
+	idleFree = 100 * time.Millisecond
+	t.Cleanup(func() { idleFree = old })
+	backend := newFakeBackend(t)
+	s, handler := newServer(Options{CacheBackendHost: backend.URL, AuthToken: "token"})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	file := randomBytes(3 * smallPart)
+	_, res := twirp(t, srv.URL, "CreateCacheEntry", `{"key":"k1","version":"v1"}`)
+	put(t, res["signed_upload_url"].(string), file)
+	if status, res := twirp(t, srv.URL, "FinalizeCacheEntryUpload", fmt.Sprintf(`{"key":"k1","version":"v1","size_bytes":"%d"}`, len(file))); status != 200 || res["ok"] != true {
+		t.Fatalf("finalize: status %d, %v", status, res)
+	}
+	if !backend.saved {
+		t.Fatal("not saved")
+	}
+	eventually(t, "the upload buffers to be given back", func() bool { return len(s.idle) == 0 })
+}

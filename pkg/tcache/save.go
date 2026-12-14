@@ -658,6 +658,11 @@ func (s *server) takeBuffer() []byte {
 func (s *server) giveBuffer(buf []byte) {
 	s.idle <- buf[:smallPart]
 	<-s.buffers
+	// With no part waiting for storage, the buffers go back to the VM after idleFree, see
+	// freeMemory. Kept, they would hold 256 MiB until the job ends.
+	if len(s.buffers) == 0 {
+		s.idleTimer.Reset(s.idleFree)
+	}
 }
 
 // putPart sends size bytes of body to storage as parts of each bytes, numbered from first, and

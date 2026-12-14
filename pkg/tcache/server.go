@@ -313,6 +313,14 @@ func (s *server) freeMemory() {
 		}
 	}
 	s.unused.Store(int32(len(s.pieces)))
+	// Upload buffers go too while no part waits for storage. A part that starts takes one first.
+	for len(s.buffers) == 0 && len(s.idle) > 0 {
+		select {
+		case <-s.idle:
+			n++
+		default:
+		}
+	}
 	if n > 0 || s.running.Load() == 0 {
 		debug.FreeOSMemory()
 	}
