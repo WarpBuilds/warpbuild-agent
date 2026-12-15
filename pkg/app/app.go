@@ -60,6 +60,7 @@ func (s *Settings) ApplyDefaults() {
 }
 
 type AgentSettings struct {
+	WarmWarpdrive           bool   `json:"warm_warpdrive,omitzero"`
 	ID                      string `json:"id"`
 	PollingSecret           string `json:"polling_secret"`
 	RunnerVerificationToken string `json:"runner_verification_token"`
@@ -354,6 +355,7 @@ func NewApp(ctx context.Context, opts *ApplicationOptions) error {
 		}
 
 		agent, err := manager.NewAgent(&manager.AgentOptions{
+			WarmWarpdrive:           settings.Agent.WarmWarpdrive,
 			ID:                      settings.Agent.ID,
 			PollingSecret:           settings.Agent.PollingSecret,
 			HostURL:                 settings.Agent.HostURL,

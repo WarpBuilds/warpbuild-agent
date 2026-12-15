@@ -1173,6 +1173,10 @@ definitions:
         type: string
       runner_instance:
         $ref: '#/definitions/commons.RunnerInstance'
+      warpdrive_paths:
+        items:
+          type: string
+        type: array
       status:
         enum:
         - unassigned
@@ -3107,6 +3111,10 @@ paths:
         in: header
         name: X-POLLING-SECRET
         required: true
+        type: string
+      - description: The guest reports Warpdrive preparation on each allocation poll.
+        in: header
+        name: X-Warpdrive-Guest
         type: string
       produces:
       - application/json

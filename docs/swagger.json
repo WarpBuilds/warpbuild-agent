@@ -2486,6 +2486,12 @@
                         "name": "X-POLLING-SECRET",
                         "in": "header",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The guest reports Warpdrive preparation on each allocation poll.",
+                        "name": "X-Warpdrive-Guest",
+                        "in": "header"
                     }
                 ],
                 "responses": {
@@ -5488,6 +5494,12 @@
                 },
                 "runner_instance": {
                     "$ref": "#/definitions/commons.RunnerInstance"
+                },
+                "warpdrive_paths": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "status": {
                     "type": "string",
