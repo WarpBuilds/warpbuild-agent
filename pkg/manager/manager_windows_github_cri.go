@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -40,20 +41,22 @@ func (m *ghWindowsCriManager) StartRunner(ctx context.Context, opts *StartRunner
 	// log all the envs
 	log.Logger().Infof("Environment variables available to the warpbuild agent:")
 	for _, env := range os.Environ() {
-		log.Logger().Infof("env: %s", env)
+		name, _, _ := strings.Cut(env, "=")
+		log.Logger().Infof("env: %s", name)
 	}
 
 	cmd := exec.CommandContext(ctx, m.CMDOptions.CMD, m.CMDOptions.Args...)
 	cmd.Env = append(cmd.Env, "WARPBUILD_GH_JIT_TOKEN="+opts.JitToken)
 	for _, env := range m.CMDOptions.Envs {
-		log.Logger().Infof("setting env %s=%s", env.Key, env.Value)
+		log.Logger().Infof("setting env %s", env.Key)
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", env.Key, env.Value))
 	}
 
 	if m.PassAllEnvs {
 		log.Logger().Infof("Adding all available envs to command...")
 		for _, env := range os.Environ() {
-			log.Logger().Infof("env: %s", env)
+			name, _, _ := strings.Cut(env, "=")
+			log.Logger().Infof("env: %s", name)
 			cmd.Env = append(cmd.Env, env)
 		}
 	}

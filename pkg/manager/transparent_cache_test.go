@@ -1,16 +1,6 @@
 package manager
 
-import (
-	"os"
-	"testing"
-
-	"github.com/warpbuilds/warpbuild-agent/pkg/log"
-)
-
-func TestMain(m *testing.M) {
-	log.Init(&log.InitOptions{})
-	os.Exit(m.Run())
-}
+import "testing"
 
 // Transparent cache is on only for a job whose variables say so. The backend sets the variable
 // when the job is given to the VM, so a VM from the warm pool gets it too.
