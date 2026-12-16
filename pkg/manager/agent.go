@@ -178,6 +178,10 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				if err := a.handleClaudeAgentAllocation(ctx, allocationDetails); err != nil {
 					return err
 				}
+			case ProviderBuildkite:
+				if err := a.handleBuildkiteAllocation(ctx, opts, allocationDetails); err != nil {
+					return err
+				}
 			default:
 				if err := a.handleGithubAllocation(ctx, opts, allocationDetails); err != nil {
 					return err
