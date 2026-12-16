@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -38,10 +39,7 @@ func (*CleanupCallbackHook) PostEndHook(ctx context.Context, opts *manager.PostE
 	for {
 		select {
 		case <-ticker.C:
-			_, res, err := NewWarpBuildClient(opts.StartRunnerOptions.AgentOptions).V1RunnerInstanceAPI.
-				RunnerInstanceCleanupHook(ctx, opts.StartRunnerOptions.AgentOptions.ID).
-				XPOLLINGSECRET(opts.StartRunnerOptions.AgentOptions.PollingSecret).
-				Execute()
+			res, err := callCleanupHook(ctx, opts)
 			if err != nil {
 				log.Logger().Errorf("failed to call cleanup hook runner instance: %v", err)
 				continue
@@ -54,4 +52,23 @@ func (*CleanupCallbackHook) PostEndHook(ctx context.Context, opts *manager.PostE
 			return nil
 		}
 	}
+}
+
+// callCleanupHook sends a reason through manager.PostRunnerInstance because the generated call has no body. Without a
+// reason, the call stays the generated one, which every backend version accepts.
+func callCleanupHook(ctx context.Context, opts *manager.PostEndHookOptions) (*http.Response, error) {
+	agent := opts.StartRunnerOptions.AgentOptions
+	if opts.CleanupReason == "" {
+		_, res, err := NewWarpBuildClient(agent).V1RunnerInstanceAPI.
+			RunnerInstanceCleanupHook(ctx, agent.ID).
+			XPOLLINGSECRET(agent.PollingSecret).
+			Execute()
+		return res, err
+	}
+
+	body, err := json.Marshal(map[string]string{"reason": opts.CleanupReason})
+	if err != nil {
+		return nil, err
+	}
+	return manager.PostRunnerInstance(ctx, agent, "cleanup_hook", http.Header{"X-Polling-Secret": {agent.PollingSecret}}, body)
 }
