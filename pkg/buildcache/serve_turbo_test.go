@@ -191,7 +191,7 @@ func TestServeStopsWithTurboreposCallsUnderWay(t *testing.T) {
 }
 
 func TestServeRefusesToolsItDoesNotKnow(t *testing.T) {
-	for _, tools := range [][]string{{"nx"}, {ToolBazel, "gradle"}, {ToolTurbo, ToolTurbo}, {""}} {
+	for _, tools := range [][]string{{"gradle"}, {ToolBazel, "sccache"}, {ToolTurbo, ToolTurbo}, {ToolNx, ToolBazel, ToolNx}, {""}} {
 		opts := plainOptions(t)
 		opts.Tools = tools
 		if _, err := start(t.Context(), opts, dirDisk{dir: opts.MountDir}, func(Stats) error { return nil }, &logs{}); err == nil || !strings.Contains(err.Error(), "cannot serve the caches of") {
@@ -203,46 +203,56 @@ func TestServeRefusesToolsItDoesNotKnow(t *testing.T) {
 }
 
 func TestFinishTrimsEveryToolsEntries(t *testing.T) {
-	ft := newFinishTest(t, true, Stats{Attached: true, Tools: ToolStats{Turbo: Counts{Hits: 1}}})
-	archives, err := store.OpenArchives(filepath.Join(ft.opts.MountDir, store.TurboDir), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{"old", "new"} {
-		w, err := archives.NewWriter(key, 3, nil)
+	ft := newFinishTest(t, true, Stats{Attached: true, Tools: ToolStats{Turbo: Counts{Hits: 1}, Nx: Counts{Hits: 1}}})
+	var olds []string
+	kept := map[string]*store.Archives{}
+	for _, dir := range []string{store.TurboDir, store.NxDir} {
+		archives, err := store.OpenArchives(filepath.Join(ft.opts.MountDir, dir), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte(key)); err != nil {
+		kept[dir] = archives
+		for _, key := range []string{"old", "new"} {
+			w, err := archives.NewWriter(key, 3, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(key)); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old, err := filepath.Glob(filepath.Join(ft.opts.MountDir, dir, "archives", "*", "old"))
+		if err != nil || len(old) != 1 {
+			t.Fatalf("the old archive is at %v, %v", old, err)
+		}
+		when := ft.agedBy(31)
+		if err := os.Chtimes(old[0], when, when); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.Commit(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	old, err := filepath.Glob(filepath.Join(ft.opts.MountDir, store.TurboDir, "archives", "*", "old"))
-	if err != nil || len(old) != 1 {
-		t.Fatalf("the old archive is at %v, %v", old, err)
-	}
-	when := ft.agedBy(31)
-	if err := os.Chtimes(old[0], when, when); err != nil {
-		t.Fatal(err)
+		olds = append(olds, old[0])
 	}
 	ft.run(t)
 
-	if exists(t, old[0]) {
-		t.Fatal("an archive unused for 31 days was kept")
+	for _, old := range olds {
+		if exists(t, old) {
+			t.Fatalf("%s, unused for 31 days, was kept", old)
+		}
 	}
-	kept, err := archives.Peek("new")
-	if err != nil {
-		t.Fatalf("the archive stored by this job: %v", err)
+	for dir, archives := range kept {
+		ar, err := archives.Peek("new")
+		if err != nil {
+			t.Fatalf("the %s archive stored by this job: %v", dir, err)
+		}
+		ar.Close()
 	}
-	kept.Close()
 	if left := ft.left(t); len(left) != 2 {
 		t.Fatalf("left Bazel entries %v days old", left)
 	}
-	// Bazel's two entries of 31 days, and the archive.
-	if got, _ := readStats(filepath.Join(ft.opts.RunDir, statsFile)); got.EntriesTrimmed != 3 || got.TrimDays != 30 {
+	// Bazel's two entries of 31 days, and the two archives.
+	if got, _ := readStats(filepath.Join(ft.opts.RunDir, statsFile)); got.EntriesTrimmed != 4 || got.TrimDays != 30 {
 		t.Fatalf("stats file = %+v", got)
 	}
 }

@@ -13,8 +13,8 @@ skip_reason="${WARPBUILD_BAZEL_CACHE_SKIP:-}"
 
 unit=warpbuild-bazel-cache.service
 unit_file="$root/run/systemd/system/$unit"
-port_file="$root/run/warpbuild-bazel-cache/port"
-turbo_port_file="$root/run/warpbuild-bazel-cache/turbo-port"
+run_dir="$root/run/warpbuild-bazel-cache"
+port_file="$run_dir/port"
 rc="$root/etc/bazel.bazelrc"
 begin="# BEGIN warpbuild bazel cache"
 end="# END warpbuild bazel cache"
@@ -30,12 +30,21 @@ wants() {
 say() {
   case "$1" in
   turbo) echo "[turbo-cache] Turborepo remote cache $2" ;;
+  nx) echo "[nx-cache] Nx remote cache $2" ;;
   *) echo "[bazel-cache] Bazel remote cache $2" ;;
   esac
 }
 
+# env_lines <tool> <port> are the lines of the job's environment that point the tool at its cache.
+env_lines() {
+  case "$1" in
+  turbo) printf 'TURBO_API=http://127.0.0.1:%s\nTURBO_TOKEN=warpbuild\nTURBO_TEAM=warpbuild\n' "$2" ;;
+  nx) printf 'NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:%s\n' "$2" ;;
+  esac
+}
+
 skip() {
-  for tool in bazel turbo; do
+  for tool in bazel turbo nx; do
     if wants "$tool"; then say "$tool" "not configured: $*"; fi
   done
   leave
@@ -74,7 +83,7 @@ esac
 # An agentd whose cache serve takes no --tools serves Bazel's cache and no other.
 serve=""
 flags=""
-for tool in bazel turbo; do
+for tool in bazel turbo nx; do
   wants "$tool" || continue
   if [ "$tool" = bazel ] || printf '%s\n' "$help" | grep -e '--tools' | grep -qw -e "$tool"; then
     serve="${serve:+$serve,}$tool"
@@ -123,22 +132,21 @@ case ",$serve," in
 esac
 # What a job-started hook adds to GITHUB_ENV replaces the workflow's and the job's env for the job's steps, so the
 # label wins over a remote cache they name. A step's own env still wins over it.
-case ",$serve," in
-*,turbo,*)
-  port="$(cat "$turbo_port_file" 2>/dev/null)"
+for tool in turbo nx; do
+  case ",$serve," in *",$tool,"*) ;; *) continue ;; esac
+  port="$(cat "$run_dir/$tool-port" 2>/dev/null)"
   case "$port" in
-  "" | *[!0-9]*) say turbo "not configured: cache serve named no port" ;;
+  "" | *[!0-9]*) say "$tool" "not configured: cache serve named no port" ;;
   *)
-    if [ -n "${GITHUB_ENV:-}" ] && printf 'TURBO_API=http://127.0.0.1:%s\nTURBO_TOKEN=warpbuild\nTURBO_TEAM=warpbuild\n' "$port" >>"$GITHUB_ENV"; then
-      say turbo "configured at 127.0.0.1:$port; $mode"
+    if [ -n "${GITHUB_ENV:-}" ] && env_lines "$tool" "$port" >>"$GITHUB_ENV"; then
+      say "$tool" "configured at 127.0.0.1:$port; $mode"
       told=1
     else
-      say turbo "not configured: the job's environment file cannot be written"
+      say "$tool" "not configured: the job's environment file cannot be written"
     fi
     ;;
   esac
-  ;;
-esac
+done
 # A server that no tool of the job was told of serves nobody.
 [ -n "$told" ] || leave
 exit 0

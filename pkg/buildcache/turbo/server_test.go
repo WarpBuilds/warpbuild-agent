@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/loopback"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
 )
 
@@ -303,7 +304,7 @@ func TestOnlyCallsThatNameTheLoopbackAreServed(t *testing.T) {
 			}
 		}
 	}
-	for _, host := range []string{loopback + ":" + port, "LocalHost:" + port, loopback} {
+	for _, host := range []string{loopback.Address + ":" + port, "LocalHost:" + port, loopback.Address} {
 		if got := h.do(http.MethodGet, artifacts+"/"+taskKey, nil, map[string]string{"Host": host}); got.status != http.StatusOK || got.body != "outputs" {
 			t.Fatalf("GET naming %q = %d %q", host, got.status, got.body)
 		}

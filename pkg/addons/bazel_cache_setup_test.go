@@ -17,6 +17,7 @@ const (
 	otherRC       = "build --jobs=8\n"
 	fakePort      = "41234"
 	fakeTurboPort = "41235"
+	fakeNxPort    = "41236"
 	unitPath      = "run/systemd/system/warpbuild-bazel-cache.service"
 )
 
@@ -27,9 +28,10 @@ exit 0
 `
 
 // What cache serve --help prints for its --tools flag. The command's own test holds it to this line.
-const toolsFlagHelp = "      --tools strings   the build tools to serve, of bazel and turbo (default [bazel])"
+const toolsFlagHelp = "      --tools strings   the build tools to serve, of bazel, turbo and nx (default [bazel])"
 
-const toolsAgentd = `#!/bin/sh
+func agentdServing(flagHelp string) string {
+	return `#!/bin/sh
 [ "$*" = "cache serve --help" ] && cat <<'HELP'
 Serve the tools' caches on 127.0.0.1; mount the repo's cache disk on the first data call
 
@@ -38,10 +40,17 @@ Usage:
 
 Flags:
   -h, --help            help for serve
-` + toolsFlagHelp + `
+` + flagHelp + `
 HELP
 exit 0
 `
+}
+
+var (
+	toolsAgentd = agentdServing(toolsFlagHelp)
+	// The agentd of the releases that brought Turborepo's cache.
+	turboAgentd = agentdServing("      --tools strings   the build tools to serve, of bazel and turbo (default [bazel])")
+)
 
 const oldAgentd = `#!/bin/sh
 printf 'Manages runner lifecycle\n\nUsage:\n  agentd [flags]\n'
@@ -63,6 +72,7 @@ if [ "$1" = start ]; then
   flags="$(sed -n 's/^ExecStart=.* cache serve//p' "$WARPBUILD_BAZEL_CACHE_ROOT/run/systemd/system/warpbuild-bazel-cache.service")"
   case "$flags" in "" | *bazel*) echo ` + fakePort + ` >"$run/port" ;; esac
   case "$flags" in *turbo*) [ -n "${FAKE_NO_TURBO_PORT:-}" ] || echo ` + fakeTurboPort + ` >"$run/turbo-port" ;; esac
+  case "$flags" in *nx*) [ -n "${FAKE_NO_NX_PORT:-}" ] || echo ` + fakeNxPort + ` >"$run/nx-port" ;; esac
 fi
 exit 0
 `
@@ -309,7 +319,10 @@ func TestBazelCacheSetupSkipsWhenBackendCoreSaysSo(t *testing.T) {
 	}
 }
 
-const turboEnv = "TURBO_API=http://127.0.0.1:" + fakeTurboPort + "\nTURBO_TOKEN=warpbuild\nTURBO_TEAM=warpbuild\n"
+const (
+	turboEnv = "TURBO_API=http://127.0.0.1:" + fakeTurboPort + "\nTURBO_TOKEN=warpbuild\nTURBO_TEAM=warpbuild\n"
+	nxEnv    = "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:" + fakeNxPort + "\n"
+)
 
 // githubEnv is the file GitHub's runner reads a job's environment from, as a hook finds it: there, and maybe not empty.
 func githubEnv(t *testing.T) string {
@@ -336,18 +349,26 @@ func TestBuildCacheSetupWiresTheToolsTheLabelsAskedFor(t *testing.T) {
 	const kept = "WARPBUILD_GITHUB_RESULTS_URL=https://results.example\n"
 	bazelLine := "[bazel-cache] Bazel remote cache configured at 127.0.0.1:" + fakePort + " for Bazel 6.3 or later; this job's cache is saved\n"
 	turboLine := "[turbo-cache] Turborepo remote cache configured at 127.0.0.1:" + fakeTurboPort + "; this job's cache is saved\n"
+	nxLine := "[nx-cache] Nx remote cache configured at 127.0.0.1:" + fakeNxPort + "; this job's cache is saved\n"
 	for name, tc := range map[string]struct {
 		tools, agentd, flags, out, env string
 		unset                          bool
 	}{
-		"both":                             {tools: "bazel,turbo", agentd: toolsAgentd, flags: " --tools bazel,turbo", out: bazelLine + turboLine, env: kept + turboEnv},
+		"all three":                        {tools: "bazel,turbo,nx", agentd: toolsAgentd, flags: " --tools bazel,turbo,nx", out: bazelLine + turboLine + nxLine, env: kept + turboEnv + nxEnv},
+		"Bazel and Turborepo":              {tools: "bazel,turbo", agentd: toolsAgentd, flags: " --tools bazel,turbo", out: bazelLine + turboLine, env: kept + turboEnv},
+		"Turborepo and Nx":                 {tools: "nx,turbo", agentd: toolsAgentd, flags: " --tools turbo,nx", out: turboLine + nxLine, env: kept + turboEnv + nxEnv},
 		"Turborepo alone":                  {tools: "turbo", agentd: toolsAgentd, flags: " --tools turbo", out: turboLine, env: kept + turboEnv},
+		"Nx alone":                         {tools: "nx", agentd: toolsAgentd, flags: " --tools nx", out: nxLine, env: kept + nxEnv},
 		"Bazel alone":                      {tools: "bazel", agentd: toolsAgentd, flags: " --tools bazel", out: bazelLine, env: kept},
 		"none named, by an older backend":  {unset: true, agentd: toolsAgentd, flags: " --tools bazel", out: bazelLine, env: kept},
-		"a tool this script does not know": {tools: "bazel,nx", agentd: toolsAgentd, flags: " --tools bazel", out: bazelLine, env: kept},
+		"a tool this script does not know": {tools: "bazel,gradle", agentd: toolsAgentd, flags: " --tools bazel", out: bazelLine, env: kept},
 		"both, on an agentd that serves only Bazel": {
 			tools: "bazel,turbo", agentd: newAgentd, env: kept,
 			out: "[turbo-cache] Turborepo remote cache not configured: AGENTD does not serve it\n" + bazelLine,
+		},
+		"all three, on an agentd that serves Bazel and Turborepo": {
+			tools: "bazel,turbo,nx", agentd: turboAgentd, flags: " --tools bazel,turbo", env: kept + turboEnv,
+			out: "[nx-cache] Nx remote cache not configured: AGENTD does not serve it\n" + bazelLine + turboLine,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -379,26 +400,28 @@ func TestBuildCacheSetupWiresTheToolsTheLabelsAskedFor(t *testing.T) {
 // An agentd that cannot serve the one tool asked for is not started: its cache serve would set Bazel's cache up, which
 // stops a Bazel older than 6.3 in a job that asked for nothing of Bazel's.
 func TestBuildCacheSetupStartsNothingItWasNotAskedFor(t *testing.T) {
-	for name, rc := range bazelrcs {
-		t.Run(name, func(t *testing.T) {
-			h := newHost(t, rc)
-			env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "turbo", "GITHUB_ENV": githubEnv(t)}
+	for tool, says := range map[string]string{"turbo": "[turbo-cache] Turborepo", "nx": "[nx-cache] Nx"} {
+		for name, rc := range bazelrcs {
+			t.Run(tool+", "+name, func(t *testing.T) {
+				h := newHost(t, rc)
+				env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": tool, "GITHUB_ENV": githubEnv(t)}
 
-			out := h.run(env)
+				out := h.run(env)
 
-			if want := "[turbo-cache] Turborepo remote cache not configured: " + h.agentd + " does not serve it\n"; out != want {
-				t.Fatalf("output:\n%s\nwant:\n%s", out, want)
-			}
-			if calls, unit := h.systemctl(), h.read(unitPath); calls != "" || unit != "" {
-				t.Fatalf("systemctl calls:\n%s\nunit:\n%s", calls, unit)
-			}
-			if got := h.read("etc/bazel.bazelrc"); got != otherRC {
-				t.Fatalf("bazelrc:\n%s", got)
-			}
-			if got := readFile(t, env["GITHUB_ENV"]); strings.Contains(got, "TURBO") {
-				t.Fatalf("the job's environment file:\n%s", got)
-			}
-		})
+				if want := says + " remote cache not configured: " + h.agentd + " does not serve it\n"; out != want {
+					t.Fatalf("output:\n%s\nwant:\n%s", out, want)
+				}
+				if calls, unit := h.systemctl(), h.read(unitPath); calls != "" || unit != "" {
+					t.Fatalf("systemctl calls:\n%s\nunit:\n%s", calls, unit)
+				}
+				if got := h.read("etc/bazel.bazelrc"); got != otherRC {
+					t.Fatalf("bazelrc:\n%s", got)
+				}
+				if got := readFile(t, env["GITHUB_ENV"]); strings.Contains(got, "TURBO") || strings.Contains(got, "NX_") {
+					t.Fatalf("the job's environment file:\n%s", got)
+				}
+			})
+		}
 	}
 }
 
@@ -414,21 +437,22 @@ func TestBuildCacheSetupTellsEveryToolWhyThereIsNoCache(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHost(t, otherRC+block("1"))
 			h.write(h.agentd, toolsAgentd, 0o755)
-			env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "bazel,turbo", "GITHUB_ENV": githubEnv(t)}
+			env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "bazel,turbo,nx", "GITHUB_ENV": githubEnv(t)}
 			for k, v := range tc.env {
 				env[k] = v
 			}
 
 			out := h.run(env)
 
-			want := "[bazel-cache] Bazel remote cache not configured: " + tc.reason + "\n[turbo-cache] Turborepo remote cache not configured: " + tc.reason + "\n"
+			want := "[bazel-cache] Bazel remote cache not configured: " + tc.reason + "\n[turbo-cache] Turborepo remote cache not configured: " + tc.reason +
+				"\n[nx-cache] Nx remote cache not configured: " + tc.reason + "\n"
 			if out != want {
 				t.Fatalf("output:\n%s\nwant:\n%s", out, want)
 			}
 			if got := h.read("etc/bazel.bazelrc"); got != otherRC {
 				t.Fatalf("bazelrc:\n%s", got)
 			}
-			if got := readFile(t, env["GITHUB_ENV"]); strings.Contains(got, "TURBO") {
+			if got := readFile(t, env["GITHUB_ENV"]); strings.Contains(got, "TURBO") || strings.Contains(got, "NX_") {
 				t.Fatalf("the job's environment file:\n%s", got)
 			}
 			if stopped := strings.Contains(h.systemctl(), "stop warpbuild-bazel-cache.service\n"); stopped != tc.started {
@@ -438,9 +462,9 @@ func TestBuildCacheSetupTellsEveryToolWhyThereIsNoCache(t *testing.T) {
 	}
 }
 
-// Turborepo learns of its cache from the job's environment alone, so a job that cannot be told has none. Bazel's is
-// set up all the same.
-func TestBuildCacheSetupWithoutAWayToTellTurborepo(t *testing.T) {
+// Turborepo and Nx learn of their caches from the job's environment alone, so a job that cannot be told has none.
+// Bazel's is set up all the same.
+func TestBuildCacheSetupWithoutAWayToTellTurborepoOrNx(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "gone", "set_env")
 	for name, tc := range map[string]struct {
 		env  map[string]string
@@ -448,12 +472,12 @@ func TestBuildCacheSetupWithoutAWayToTellTurborepo(t *testing.T) {
 	}{
 		"no environment file is named":      {says: "the job's environment file cannot be written"},
 		"the environment file is not there": {env: map[string]string{"GITHUB_ENV": missing}, says: "the job's environment file cannot be written"},
-		"cache serve left no port":          {env: map[string]string{"GITHUB_ENV": githubEnv(t), "FAKE_NO_TURBO_PORT": "1"}, says: "cache serve named no port"},
+		"cache serve left no port":          {env: map[string]string{"GITHUB_ENV": githubEnv(t), "FAKE_NO_TURBO_PORT": "1", "FAKE_NO_NX_PORT": "1"}, says: "cache serve named no port"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHost(t, otherRC)
 			h.write(h.agentd, toolsAgentd, 0o755)
-			env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "bazel,turbo"}
+			env := map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "bazel,turbo,nx"}
 			for k, v := range tc.env {
 				env[k] = v
 			}
@@ -461,6 +485,7 @@ func TestBuildCacheSetupWithoutAWayToTellTurborepo(t *testing.T) {
 			out := h.run(env)
 
 			if !strings.Contains(out, "[turbo-cache] Turborepo remote cache not configured: "+tc.says+"\n") ||
+				!strings.Contains(out, "[nx-cache] Nx remote cache not configured: "+tc.says+"\n") ||
 				!strings.Contains(out, "[bazel-cache] Bazel remote cache configured at 127.0.0.1:"+fakePort) {
 				t.Fatalf("output:\n%s", out)
 			}
@@ -478,9 +503,10 @@ func TestBuildCacheSetupStopsAServerNoToolWasToldOf(t *testing.T) {
 	h := newHost(t, otherRC)
 	h.write(h.agentd, toolsAgentd, 0o755)
 
-	out := h.run(map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "turbo"})
+	out := h.run(map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "turbo,nx"})
 
-	if want := "[turbo-cache] Turborepo remote cache not configured: the job's environment file cannot be written\n"; out != want {
+	if want := "[turbo-cache] Turborepo remote cache not configured: the job's environment file cannot be written\n" +
+		"[nx-cache] Nx remote cache not configured: the job's environment file cannot be written\n"; out != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if calls := h.systemctl(); !strings.HasSuffix(calls, "start warpbuild-bazel-cache.service\nstop warpbuild-bazel-cache.service\n") {
@@ -491,8 +517,9 @@ func TestBuildCacheSetupStopsAServerNoToolWasToldOf(t *testing.T) {
 func TestBuildCacheSetupTellsAReadOnlyJobSo(t *testing.T) {
 	h := newHost(t, "")
 	h.write(h.agentd, toolsAgentd, 0o755)
-	out := h.run(map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "turbo", "GITHUB_ENV": githubEnv(t)})
-	if want := "[turbo-cache] Turborepo remote cache configured at 127.0.0.1:" + fakeTurboPort + "; read only: this job's writes are not saved\n"; out != want {
+	out := h.run(map[string]string{"WARPBUILD_BUILD_CACHE_TOOLS": "turbo,nx", "GITHUB_ENV": githubEnv(t)})
+	if want := "[turbo-cache] Turborepo remote cache configured at 127.0.0.1:" + fakeTurboPort + "; read only: this job's writes are not saved\n" +
+		"[nx-cache] Nx remote cache configured at 127.0.0.1:" + fakeNxPort + "; read only: this job's writes are not saved\n"; out != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if unit := h.read(unitPath); !strings.Contains(unit, "\nEnvironment=WARPBUILD_BAZEL_CACHE_WRITE=false\n") {

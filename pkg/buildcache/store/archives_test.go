@@ -442,7 +442,7 @@ func TestAReadBesideAnUploadOfTheSameKey(t *testing.T) {
 
 		return info, err
 	}
-	a, err := openArchives(root, &health{}, lstat)
+	a, err := openArchives(root, &health{}, &reserved{}, lstat)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func TestADiskWithNoRoomForTheArchivesKeepsBazelsStore(t *testing.T) {
 
 	var heard []error
 	caches, err := OpenAll(mount, func(err error) { heard = append(heard, err) })
-	if err != nil || caches.Turbo != nil || len(heard) != 0 {
+	if err != nil || caches.Turbo != nil || caches.Nx != nil || len(heard) != 0 {
 		t.Fatalf("OpenAll = %+v, %v; the disk was told failed %d times", caches, err, len(heard))
 	}
 	if has, err := caches.Bazel.Has(blob); err != nil || !has {
@@ -504,7 +504,7 @@ func TestADiskWithNoRoomForTheArchivesKeepsBazelsStore(t *testing.T) {
 
 	full = false
 	caches, err = OpenAll(mount, nil)
-	if err != nil || caches.Turbo == nil {
+	if err != nil || caches.Turbo == nil || caches.Nx == nil {
 		t.Fatalf("OpenAll once there is room = %+v, %v", caches, err)
 	}
 	upload(t, caches.Turbo, taskKey, []byte("outputs"), nil)
@@ -750,8 +750,10 @@ func TestTrimAllOfADiskWithoutArchivesTrimsBazelsStore(t *testing.T) {
 	if n, err := TrimAll(t.Context(), mount, time.Now().Add(-30*24*time.Hour)); err != nil || n != 1 {
 		t.Fatalf("TrimAll = %d, %v", n, err)
 	}
-	if _, err := os.Lstat(filepath.Join(mount, TurboDir)); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the trim made %s: %v", TurboDir, err)
+	for _, dir := range []string{TurboDir, NxDir} {
+		if _, err := os.Lstat(filepath.Join(mount, dir)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("the trim made %s: %v", dir, err)
+		}
 	}
 }
 
@@ -774,7 +776,7 @@ func TestOpenAllMakesTheStoresOfADiskThatHasOnlyBazels(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, dir := range []string{BazelDir, TurboDir} {
+	for _, dir := range []string{BazelDir, TurboDir, NxDir} {
 		t.Run("a link as "+dir, func(t *testing.T) {
 			mount := t.TempDir()
 			if _, err := OpenAll(mount, nil); err != nil {
@@ -815,8 +817,8 @@ func TestTheStoresOfADiskFailTogether(t *testing.T) {
 					t.Fatalf("Open = %v", err)
 				}
 			}
-			if !caches.Bazel.Failed() || !caches.Turbo.Failed() || len(heard) != 1 {
-				t.Fatalf("failed: bazel %t, turbo %t, told %d times", caches.Bazel.Failed(), caches.Turbo.Failed(), len(heard))
+			if !caches.Bazel.Failed() || !caches.Turbo.Failed() || !caches.Nx.Failed() || len(heard) != 1 {
+				t.Fatalf("failed: bazel %t, turbo %t, nx %t, told %d times", caches.Bazel.Failed(), caches.Turbo.Failed(), caches.Nx.Failed(), len(heard))
 			}
 			_ = caches.Turbo.Fail(ioError("write", "x", syscall.EROFS))
 			_ = caches.Bazel.Fail(ioError("write", "x", syscall.EIO))

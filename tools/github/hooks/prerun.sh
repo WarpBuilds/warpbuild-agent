@@ -42,7 +42,7 @@ cat <<EOF > warpbuild_body.json
   "repo_ref": "$GITHUB_REF",
   "repo_ref_type": "$GITHUB_REF_TYPE",
   "repository_id": "$GITHUB_REPOSITORY_ID",
-  "build_cache_tools": ["bazel", "turbo"]
+  "build_cache_tools": ["bazel", "turbo", "nx"]
 }
 EOF
 

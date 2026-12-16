@@ -21,9 +21,12 @@ func Trim(ctx context.Context, root string, cutoff time.Time) (deleted int64, er
 // TrimAll trims every store of the disk mounted at mount. The archives go first: they are few, and Bazel's blobs
 // can take all the time there is.
 func TrimAll(ctx context.Context, mount string, cutoff time.Time) (deleted int64, err error) {
-	deleted, err = trimKinds(ctx, filepath.Join(mount, TurboDir), archiveKinds, cutoff, rand.IntN(prefixes), os.Lstat)
-	if err != nil {
-		return deleted, err
+	for _, dir := range []string{TurboDir, NxDir} {
+		n, err := trimKinds(ctx, filepath.Join(mount, dir), archiveKinds, cutoff, rand.IntN(prefixes), os.Lstat)
+		deleted += n
+		if err != nil {
+			return deleted, err
+		}
 	}
 	n, err := Trim(ctx, filepath.Join(mount, BazelDir), cutoff)
 

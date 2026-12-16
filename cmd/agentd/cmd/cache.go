@@ -51,7 +51,7 @@ func runCache(run func(context.Context, buildcache.Options, log.ILogger) error) 
 func init() {
 	// The job's setup script reads this flag's help to learn which tools this agentd serves.
 	cacheServeCmd.Flags().StringSliceVar(&cacheTools, "tools", []string{buildcache.ToolBazel},
-		"the build tools to serve, of "+buildcache.ToolBazel+" and "+buildcache.ToolTurbo)
+		"the build tools to serve, of "+buildcache.ToolNames())
 	cacheCmd.AddCommand(cacheServeCmd, cacheFinishCmd)
 	rootCmd.AddCommand(cacheCmd)
 }
