@@ -26,6 +26,7 @@ type CommonsRunnerInstanceAllocationDetails struct {
 	RunnerInstance *CommonsRunnerInstance `json:"runner_instance,omitempty"`
 	Status *string `json:"status,omitempty"`
 	ClaudeAgentApplicationDetails *CommonsClaudeAgentApplicationDetails `json:"claude_agent_application_details,omitempty"`
+	BuildkiteApplicationDetails *CommonsBuildkiteApplicationDetails `json:"buildkite_application_details,omitempty"`
 	TelemetryEnabled *bool `json:"telemetry_enabled,omitempty"`
 	TelemetryExport *CommonsTelemetryExportConfig `json:"telemetry_export,omitempty"`
 	TelemetryTemplate *CommonsTelemetryTemplate `json:"telemetry_template,omitempty"`
@@ -211,6 +212,38 @@ func (o *CommonsRunnerInstanceAllocationDetails) SetClaudeAgentApplicationDetail
 	o.ClaudeAgentApplicationDetails = &v
 }
 
+// GetBuildkiteApplicationDetails returns the BuildkiteApplicationDetails field value if set, zero value otherwise.
+func (o *CommonsRunnerInstanceAllocationDetails) GetBuildkiteApplicationDetails() CommonsBuildkiteApplicationDetails {
+	if o == nil || IsNil(o.BuildkiteApplicationDetails) {
+		var ret CommonsBuildkiteApplicationDetails
+		return ret
+	}
+	return *o.BuildkiteApplicationDetails
+}
+
+// GetBuildkiteApplicationDetailsOk returns a tuple with the BuildkiteApplicationDetails field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *CommonsRunnerInstanceAllocationDetails) GetBuildkiteApplicationDetailsOk() (*CommonsBuildkiteApplicationDetails, bool) {
+	if o == nil || IsNil(o.BuildkiteApplicationDetails) {
+		return nil, false
+	}
+	return o.BuildkiteApplicationDetails, true
+}
+
+// HasBuildkiteApplicationDetails returns a boolean if a field has been set.
+func (o *CommonsRunnerInstanceAllocationDetails) HasBuildkiteApplicationDetails() bool {
+	if o != nil && !IsNil(o.BuildkiteApplicationDetails) {
+		return true
+	}
+
+	return false
+}
+
+// SetBuildkiteApplicationDetails gets a reference to the given CommonsBuildkiteApplicationDetails and assigns it to the BuildkiteApplicationDetails field.
+func (o *CommonsRunnerInstanceAllocationDetails) SetBuildkiteApplicationDetails(v CommonsBuildkiteApplicationDetails) {
+	o.BuildkiteApplicationDetails = &v
+}
+
 // GetTelemetryEnabled returns the TelemetryEnabled field value if set, zero value otherwise.
 func (o *CommonsRunnerInstanceAllocationDetails) GetTelemetryEnabled() bool {
 	if o == nil || IsNil(o.TelemetryEnabled) {
@@ -335,6 +368,9 @@ func (o CommonsRunnerInstanceAllocationDetails) ToMap() (map[string]interface{},
 	if !IsNil(o.ClaudeAgentApplicationDetails) {
 		toSerialize["claude_agent_application_details"] = o.ClaudeAgentApplicationDetails
 	}
+	if !IsNil(o.BuildkiteApplicationDetails) {
+		toSerialize["buildkite_application_details"] = o.BuildkiteApplicationDetails
+	}
 	if !IsNil(o.TelemetryEnabled) {
 		toSerialize["telemetry_enabled"] = o.TelemetryEnabled
 	}
@@ -372,6 +408,7 @@ func (o *CommonsRunnerInstanceAllocationDetails) UnmarshalJSON(bytes []byte) (er
 		delete(additionalProperties, "runner_instance")
 		delete(additionalProperties, "status")
 		delete(additionalProperties, "claude_agent_application_details")
+		delete(additionalProperties, "buildkite_application_details")
 		delete(additionalProperties, "telemetry_enabled")
 		delete(additionalProperties, "telemetry_export")
 		delete(additionalProperties, "telemetry_template")

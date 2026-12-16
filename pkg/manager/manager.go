@@ -23,6 +23,7 @@ type ManagerOptions struct {
 	GithubCRI        *GithubCRIOptions        `json:"github_cri"`
 	GithubWindowsCRI *GithubWindowsCRIOptions `json:"github_windows_cri"`
 	Claude           *ClaudeOptions           `json:"claude"`
+	Buildkite        *BuildkiteOptions        `json:"buildkite"`
 }
 
 func NewManager(opts *ManagerOptions) IManager {
@@ -35,6 +36,8 @@ func NewManager(opts *ManagerOptions) IManager {
 		return newGithubWindowsCRIManager(opts)
 	case ProviderClaudeAgent:
 		return newClaudeManager(opts)
+	case ProviderBuildkite:
+		return newBuildkiteManager(opts)
 	default:
 		panic("unknown provider")
 	}
