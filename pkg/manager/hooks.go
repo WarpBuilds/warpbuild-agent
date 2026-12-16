@@ -16,6 +16,8 @@ type IPreStartHook interface {
 type PostEndHookOptions struct {
 	StartRunnerOptions *StartRunnerOptions `json:"start_runner_options"`
 	ManagerOptions     *ManagerOptions     `json:"manager_options"`
+	// CleanupReason, if set, tells the backend in the cleanup call why the runner ended.
+	CleanupReason string `json:"cleanup_reason,omitempty"`
 }
 
 type IPostEndHook interface {
