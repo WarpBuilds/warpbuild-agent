@@ -180,6 +180,14 @@ func TestBuildkiteJobEnds(t *testing.T) {
 			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 401 Unauthorized: The token does not allow registration to this queue",
 			events: []string{"pre_hook", "start", "post_end", "cleanup_reason=agent_token_refused", "cleanup_detail=The_token_does_not_allow_registration_to_this_queue"},
 		},
+		{
+			name: "a refused line before the last 4 KiB of stderr",
+			exit: "1",
+			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 401 Unauthorized: The token does not allow registration to this queue\n" +
+				strings.Repeat("2026-12-16 20:05:00 WARN   POST https://agent-edge.buildkite.com/v3/register: 503 Service Unavailable\n", 60) +
+				"buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 503 Service Unavailable",
+			events: ran,
+		},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
 		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: ran},
 		{name: "the backend refuses the pre_hook", exit: "0", preHookStatus: http.StatusInternalServerError, events: []string{"pre_hook", "post_end"}},
@@ -223,43 +231,55 @@ func TestBuildkiteJobEnds(t *testing.T) {
 }
 
 // buildkite-agent prints the error that stops it as its last line on stderr. Only a refused registration (401 or 403)
-// is an agent token that Buildkite refused. The detail is Buildkite's text: one line of at most 200 printable
-// characters, with no Buildkite token in it.
+// is an agent token that Buildkite refused, and only when buildkite-agent ended with a code that is not 0 and not 27.
+// The detail is Buildkite's text: one line of at most 200 printable characters, with no Buildkite token in it.
 func TestBuildkiteTokenRefused(t *testing.T) {
 	const register = "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: "
 	for _, tc := range []struct {
 		name   string
+		exit   int
 		stderr string
 		reason string
 		detail string
 	}{
 		{
 			name:   "the token does not allow the queue",
+			exit:   1,
 			stderr: "2026-12-16 20:05:00 INFO   Registering agent with Buildkite...\n" + register + "401 Unauthorized: The token does not allow registration to this queue\n",
 			reason: "agent_token_refused",
 			detail: "The token does not allow registration to this queue",
 		},
-		{name: "a 403 with no text", stderr: register + "403 Forbidden\n", reason: "agent_token_refused"},
+		{name: "a 403 with no text", exit: 1, stderr: register + "403 Forbidden\n", reason: "agent_token_refused"},
 		{
 			name:   "a 401 from a call after the registration",
+			exit:   1,
 			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/connect: 401 Unauthorized: Invalid access token\n",
 		},
-		{name: "a registration that fails with a different status", stderr: register + "503 Service Unavailable\n"},
+		{name: "a registration that fails with a different status", exit: 1, stderr: register + "503 Service Unavailable\n"},
+		{name: "exit code 0 gives no reason", exit: 0, stderr: register + "401 Unauthorized: x\n"},
+		{
+			name:   "a job that is no longer available wins over a refused line",
+			exit:   27,
+			stderr: register + "401 Unauthorized: x\n",
+			reason: "job_not_available",
+		},
 		{
 			name:   "a token on the line, split by a control character",
+			exit:   1,
 			stderr: register + "401 Unauthorized: The token bkct_0123\x1b456789abcdef is revoked\r\n",
 			reason: "agent_token_refused",
 			detail: "The token [REDACTED] is revoked",
 		},
 		{
 			name:   "a text longer than 200 characters",
+			exit:   1,
 			stderr: register + "401 Unauthorized: " + strings.Repeat("é", 201) + "\n",
 			reason: "agent_token_refused",
 			detail: strings.Repeat("é", 200),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reason, detail := buildkiteCleanup(1, []byte(tc.stderr))
+			reason, detail := buildkiteCleanup(tc.exit, []byte(tc.stderr))
 			if reason != tc.reason || detail != tc.detail {
 				t.Fatalf("reason %q, detail %q; want %q, %q", reason, detail, tc.reason, tc.detail)
 			}
