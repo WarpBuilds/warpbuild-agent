@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
@@ -39,6 +41,11 @@ const (
 	// Buildkite sends no event for a job that is cancelled before a VM takes it. With this reason, the backend can close
 	// the job's row.
 	cleanupReasonJobNotAvailable = "job_not_available"
+	// With this reason, the backend can tell the customer that Buildkite refused the agent token.
+	cleanupReasonAgentTokenRefused = "agent_token_refused"
+	maxCleanupDetail               = 200
+	// The fatal line of buildkite-agent can quote 512 bytes of an answer that is not JSON.
+	buildkiteStderrTail = 4 << 10
 )
 
 var (
@@ -56,6 +63,11 @@ var (
 	preHookRetry = 2 * time.Second
 	// By default, buildkite-agent gives a cancelled job 10 seconds to stop and 5 more to send its log.
 	buildkiteStopWait = 30 * time.Second
+	// buildkite-agent prints the error that stops it as one line on stderr. Buildkite answers the registration with 401
+	// or 403 when it refuses the agent token, for example for a queue that the token does not allow.
+	registrationRefused = regexp.MustCompile(`(?m)^buildkite-agent: fatal: POST \S+/register: 40[13]\b[^:\n]*(?:: (.*))?$`)
+	// Buildkite's tokens start with "bk", a few letters and "_", such as bkct_ for a cluster agent token.
+	buildkiteToken = regexp.MustCompile(`bk[a-z]+_[\w.-]*`)
 )
 
 func (a *agentImpl) handleBuildkiteAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
@@ -120,13 +132,13 @@ func newBuildkiteManager(opts *ManagerOptions) IManager {
 // StartRunner runs buildkite-agent for one job. Every end of the job is a completed run: an agent that started again
 // would get the same job.
 func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOptions) (*StartRunnerOutput, error) {
-	reason, err := m.run(ctx, opts)
+	reason, detail, err := m.run(ctx, opts)
 	if err != nil {
 		log.Logger().Errorf("buildkite: %v", err)
 	}
 
 	for _, hook := range GetHooks[IPostEndHook]() {
-		if err := hook.PostEndHook(ctx, &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts, CleanupReason: reason}); err != nil {
+		if err := hook.PostEndHook(ctx, &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts, CleanupReason: reason, CleanupDetail: detail}); err != nil {
 			log.Logger().Errorf("error running post-end hook %s: %v", hook.HookID(), err)
 		}
 	}
@@ -134,36 +146,36 @@ func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOpt
 	return &StartRunnerOutput{RunCompletedSuccessfully: true}, nil
 }
 
-func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (cleanupReason string, err error) {
+func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (cleanupReason, cleanupDetail string, err error) {
 	b := m.opts.Buildkite
 	if _, err := os.Stat(b.Binary); err != nil {
-		return "", fmt.Errorf("buildkite-agent is not installed: %w", err)
+		return "", "", fmt.Errorf("buildkite-agent is not installed: %w", err)
 	}
 	for _, dir := range []string{b.BuildPath, b.PluginsPath, filepath.Dir(b.StdoutFile)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	stdout, err := openFile(b.StdoutFile)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer stdout.Close()
 	stderr, err := openFile(b.StderrFile)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer stderr.Close()
 
 	for _, hook := range GetHooks[IPreStartHook]() {
 		if err := hook.PreStartHook(ctx, &PreStartHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts}); err != nil {
-			return "", fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
+			return "", "", fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
 		}
 	}
 
 	// A job that is not started stays in Buildkite's queue, and the backend starts a new VM for it.
 	if err := reportJobStart(ctx, opts.AgentOptions); err != nil {
-		return "", fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
+		return "", "", fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
 	}
 
 	cmd := buildkiteCommand(ctx, b)
@@ -184,18 +196,66 @@ func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (c
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
 	err = cmd.Run()
 	if cmd.ProcessState == nil {
-		return "", fmt.Errorf("could not start buildkite-agent: %w", err)
+		return "", "", fmt.Errorf("could not start buildkite-agent: %w", err)
 	}
-	switch code := cmd.ProcessState.ExitCode(); code {
+	code := cmd.ProcessState.ExitCode()
+	switch code {
 	case 0:
 		log.Logger().Infof("buildkite: buildkite-agent exited with code 0")
 	case buildkiteJobNotAvailable:
 		log.Logger().Infof("buildkite: buildkite-agent exited with code %d: job %s is no longer available", code, b.Job.GetJobId())
-		return cleanupReasonJobNotAvailable, nil
 	default:
 		log.Logger().Errorf("buildkite: buildkite-agent exited with code %d: %v", code, err)
 	}
-	return "", nil
+	cleanupReason, cleanupDetail = buildkiteCleanup(code, fileTail(b.StderrFile, buildkiteStderrTail))
+	return cleanupReason, cleanupDetail, nil
+}
+
+// buildkiteCleanup gives the reason and the detail for the cleanup call from the exit code of buildkite-agent and the
+// end of its stderr.
+func buildkiteCleanup(exitCode int, stderrTail []byte) (reason, detail string) {
+	switch exitCode {
+	case 0:
+		return "", ""
+	case buildkiteJobNotAvailable:
+		return cleanupReasonJobNotAvailable, ""
+	}
+	match := registrationRefused.FindSubmatch(stderrTail)
+	if match == nil {
+		return "", ""
+	}
+	return cleanupReasonAgentTokenRefused, cleanupDetailOf(string(match[1]))
+}
+
+// cleanupDetailOf keeps text for the cleanup call to one line of printable characters with no Buildkite token in it.
+func cleanupDetailOf(text string) string {
+	// Control characters go first, so that one cannot split a token and keep a part of it from the redaction.
+	text = strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, text)
+	text = buildkiteToken.ReplaceAllString(text, "[REDACTED]")
+	if runes := []rune(text); len(runes) > maxCleanupDetail {
+		text = string(runes[:maxCleanupDetail])
+	}
+	return strings.TrimSpace(text)
+}
+
+// fileTail gives at most the last size bytes of a file, or nothing if the file cannot be read.
+func fileTail(name string, size int64) []byte {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	tail, _ := io.ReadAll(io.NewSectionReader(f, max(info.Size()-size, 0), size))
+	return tail
 }
 
 func buildkiteCommand(ctx context.Context, b *BuildkiteOptions) *exec.Cmd {
