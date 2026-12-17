@@ -71,7 +71,7 @@ func runPreHook(t *testing.T, response string) (out string, body map[string]any)
 // The backend sends the cache setup script only what the VM's copy of it can set up, and this is how it knows.
 func TestPreHookNamesTheBuildCacheToolsItsSetupScriptKnows(t *testing.T) {
 	_, body := runPreHook(t, `{}`)
-	if got, want := body["build_cache_tools"], []any{"bazel", "turbo"}; !reflect.DeepEqual(got, want) {
+	if got, want := body["build_cache_tools"], []any{"bazel", "turbo", "nx"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("build_cache_tools = %v, want %v", got, want)
 	}
 	if body["repository_id"] != "123" || body["vcs_workflow_run_id"] != "42" {
@@ -82,8 +82,8 @@ func TestPreHookNamesTheBuildCacheToolsItsSetupScriptKnows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(script), "\nfor tool in bazel turbo; do\n") {
-		t.Error("the setup script no longer goes through bazel and turbo, the tools the hook names")
+	if !strings.Contains(string(script), "\nfor tool in bazel turbo nx; do\n") {
+		t.Error("the setup script no longer goes through bazel, turbo and nx, the tools the hook names")
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 func TestCacheServeHelpIsWhatTheSetupScriptReads(t *testing.T) {
 	help := cacheServeCmd.UsageString()
 	assert.Contains(t, help, " cache serve [flags]\n")
-	assert.Contains(t, help, "\n      --tools strings   the build tools to serve, of bazel and turbo (default [bazel])\n")
+	assert.Contains(t, help, "\n      --tools strings   the build tools to serve, of bazel, turbo and nx (default [bazel])\n")
 }
 
 func TestRenderTelemetryTemplateFlags(t *testing.T) {

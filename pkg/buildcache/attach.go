@@ -50,16 +50,31 @@ func (g *gate) Store(ctx context.Context) (*store.Store, error) {
 	return caches.Bazel, nil
 }
 
-func (g *gate) Archives(ctx context.Context) (*store.Archives, error) {
-	caches, err := g.all(ctx)
+// toolArchives are one tool's archives, from the one attach.
+type toolArchives struct {
+	g    *gate
+	pick func(*store.Caches) *store.Archives
+}
+
+func (g *gate) turbo() toolArchives {
+	return toolArchives{g: g, pick: func(c *store.Caches) *store.Archives { return c.Turbo }}
+}
+
+func (g *gate) nx() toolArchives {
+	return toolArchives{g: g, pick: func(c *store.Caches) *store.Archives { return c.Nx }}
+}
+
+func (t toolArchives) Archives(ctx context.Context) (*store.Archives, error) {
+	caches, err := t.g.all(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if caches.Turbo == nil {
+	archives := t.pick(caches)
+	if archives == nil {
 		return nil, store.ErrNoSpace
 	}
 
-	return caches.Turbo, nil
+	return archives, nil
 }
 
 func (g *gate) wait(timeout time.Duration) {

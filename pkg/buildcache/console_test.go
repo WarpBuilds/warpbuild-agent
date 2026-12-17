@@ -32,6 +32,19 @@ func TestReportLine(t *testing.T) {
 	if b, err := os.ReadFile(c.Console); err != nil || string(b) != want {
 		t.Fatalf("the console has %q, %v; want %q", b, err, want)
 	}
+	if err := os.Truncate(c.Console, 0); err != nil {
+		t.Fatal(err)
+	}
+	both := Stats{Attached: true, Tools: ToolStats{Turbo: Counts{Hits: 1}, Nx: Counts{Misses: 3, BytesWritten: 70}}}
+	if err := c.report(both); err != nil {
+		t.Fatal(err)
+	}
+	want = `warpbuild-bazel-cache-stats {"attached":true,"attach_ms":0,"hits":0,"misses":0,"bytes_read":0,"bytes_written":0,` +
+		`"entries_trimmed":0,"trim_days":0,"writer":false,"tools":{"turbo":{"hits":1,"misses":0,"bytes_read":0,"bytes_written":0},` +
+		`"nx":{"hits":0,"misses":3,"bytes_read":0,"bytes_written":70}}}` + "\n"
+	if b, err := os.ReadFile(c.Console); err != nil || string(b) != want {
+		t.Fatalf("the console has %q, %v; want %q", b, err, want)
+	}
 	missing := Options{Console: filepath.Join(t.TempDir(), "ttyS0")}
 	if err := missing.report(Stats{}); err == nil {
 		t.Fatal("a report to a console that isn't there succeeded")

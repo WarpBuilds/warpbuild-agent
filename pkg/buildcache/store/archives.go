@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ var (
 	ErrSize    = errors.New("the archive is not of the size its upload stated")
 	ErrNoSpace = errors.New("the archive does not fit on the cache disk")
 	ErrCorrupt = errors.New("the archive is not what was stored")
+	ErrExists  = errors.New("the key holds an archive already")
 )
 
 const (
@@ -42,8 +44,13 @@ var archiveKinds = []string{archiveDir}
 // says nothing of an archive's bytes, so an archive is checked against the hash taken when it was stored.
 type Archives struct {
 	base
+	*reserved
 	free func() (int64, error)
+}
 
+// reserved is the room the uploads in flight on one disk have set aside. The archives of every tool on a disk share
+// it, as they share the disk's health.
+type reserved struct {
 	mu sync.Mutex
 	// pending is what the uploads in flight have yet to write of the sizes they stated.
 	pending int64
@@ -64,7 +71,7 @@ type archiveHeader struct {
 // OpenArchives opens one tool's archives at root, as Open does Bazel's store. free reports the bytes that can still
 // be written to root's disk; nil asks the disk.
 func OpenArchives(root string, failed func(error), free func() (int64, error)) (*Archives, error) {
-	a, err := openArchives(root, &health{failed: failed}, os.Lstat)
+	a, err := openArchives(root, &health{failed: failed}, &reserved{}, os.Lstat)
 	if err == nil && free != nil {
 		a.free = free
 	}
@@ -72,14 +79,15 @@ func OpenArchives(root string, failed func(error), free func() (int64, error)) (
 	return a, err
 }
 
-func openArchives(root string, disk *health, lstat func(string) (fs.FileInfo, error)) (*Archives, error) {
+func openArchives(root string, disk *health, held *reserved, lstat func(string) (fs.FileInfo, error)) (*Archives, error) {
 	if err := prepare(root, archiveKinds, lstat); err != nil {
 		return nil, failure(err)
 	}
 
 	return &Archives{
-		base: base{health: disk, root: root, lstat: lstat},
-		free: func() (int64, error) { return freeBytes(root) },
+		base:     base{health: disk, root: root, lstat: lstat},
+		reserved: held,
+		free:     func() (int64, error) { return freeBytes(root) },
 	}, nil
 }
 
@@ -231,6 +239,39 @@ func (r *Archive) WriteTo(w io.Writer) (sent int64, err error) {
 	return sent + int64(m), err
 }
 
+// Verify makes sure WriteTo does not end the archive short, for a reader that fails on a body cut short: it reads the
+// archive through and checks it against the hash it was stored with, and removes one that does not match. WriteTo
+// holds back the whole of an archive no longer than heldBack until it has matched, so that one is not read twice.
+func (r *Archive) Verify(ctx context.Context) error {
+	if r.Size <= heldBack {
+		return nil
+	}
+	h := sha256.New()
+	src := io.NewSectionReader(r.f, headerSize, r.Size)
+	buf := make([]byte, copyChunk)
+	var read int64
+	for read < r.Size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := src.Read(buf)
+		h.Write(buf[:n])
+		read += int64(n)
+		if errors.Is(err, io.EOF) && read < r.Size {
+			return r.unreadable(io.ErrUnexpectedEOF)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return r.unreadable(err)
+		}
+	}
+	if !bytes.Equal(h.Sum(nil), r.sum[:]) {
+		r.Discard()
+		return ErrCorrupt
+	}
+
+	return nil
+}
+
 func (r *Archive) unreadable(err error) error {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		r.Discard()
@@ -353,7 +394,14 @@ func (w *ArchiveWriter) Write(p []byte) (int, error) {
 	return n, w.a.Fail(err)
 }
 
-func (w *ArchiveWriter) Commit() error {
+// Commit stores the upload under its key, in place of an archive the key holds.
+func (w *ArchiveWriter) Commit() error { return w.commit(w.a.place) }
+
+// CommitNew stores the upload only under a key that holds no archive, and is ErrExists for one that does: Nx's cache
+// never replaces what it holds.
+func (w *ArchiveWriter) CommitNew() error { return w.commit(w.a.placeNew) }
+
+func (w *ArchiveWriter) commit(place func(tmp, dst string) error) error {
 	defer w.Abort()
 	if w.sized && w.n != w.head.Size {
 		return fmt.Errorf("%w: %d of %d bytes", ErrSize, w.n, w.head.Size)
@@ -370,11 +418,36 @@ func (w *ArchiveWriter) Commit() error {
 	if err := w.f.Close(); err != nil {
 		return w.a.Fail(err)
 	}
-	if err := w.a.place(w.f.Name(), w.a.path(w.key)); err != nil {
+	if err := place(w.f.Name(), w.a.path(w.key)); err != nil {
 		return err
 	}
 	w.release(w.owed)
 	w.done = true
+
+	return nil
+}
+
+// placeNew links tmp in at dst only where no file is: a rename would replace one. As in place, whatever else an
+// earlier job left under the name goes.
+func (a *Archives) placeNew(tmp, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return a.Fail(err)
+	}
+	info, err := a.lstat(dst)
+	switch {
+	case err == nil && info.Mode().IsRegular():
+		return ErrExists
+	case err == nil:
+		a.discard(dst, info)
+	case !errors.Is(err, fs.ErrNotExist):
+		return a.Fail(err)
+	}
+	if err := os.Link(tmp, dst); errors.Is(err, fs.ErrExist) {
+		return ErrExists
+	} else if err != nil {
+		return a.Fail(err)
+	}
+	_ = a.Fail(os.Remove(tmp))
 
 	return nil
 }

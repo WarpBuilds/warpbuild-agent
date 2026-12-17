@@ -27,6 +27,7 @@ type Stats struct {
 
 type ToolStats struct {
 	Turbo Counts `json:"turbo,omitzero"`
+	Nx    Counts `json:"nx,omitzero"`
 }
 
 type Counts struct {
@@ -125,6 +126,10 @@ type toolCounters struct {
 
 func (c *counters) turbo() toolCounters {
 	return toolCounters{c: c, pick: func(s *Stats) *Counts { return &s.Tools.Turbo }}
+}
+
+func (c *counters) nx() toolCounters {
+	return toolCounters{c: c, pick: func(s *Stats) *Counts { return &s.Tools.Nx }}
 }
 
 func (t toolCounters) Hit()          { t.c.update(func(s *Stats) { t.pick(s).Hits++ }) }

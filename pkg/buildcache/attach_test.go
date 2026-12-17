@@ -279,6 +279,7 @@ func TestIdle(t *testing.T) {
 		{Attached: true}:               false,
 		{Misses: 1, EntriesTrimmed: 2}: false,
 		{Tools: ToolStats{Turbo: Counts{Misses: 1}}}: false,
+		{Tools: ToolStats{Nx: Counts{Misses: 1}}}:    false,
 	} {
 		if got := s.idle(); got != want {
 			t.Errorf("%+v idle = %v", s, got)
@@ -299,6 +300,8 @@ func TestUsed(t *testing.T) {
 		{Tools: ToolStats{Turbo: Counts{Misses: 1}}}:       true,
 		{Tools: ToolStats{Turbo: Counts{BytesRead: 1}}}:    true,
 		{Tools: ToolStats{Turbo: Counts{BytesWritten: 1}}}: true,
+		{Tools: ToolStats{Nx: Counts{Hits: 1}}}:            true,
+		{Tools: ToolStats{Nx: Counts{BytesWritten: 1}}}:    true,
 	} {
 		if got := s.used(); got != want {
 			t.Errorf("%+v used = %v", s, got)
@@ -412,8 +415,10 @@ func TestAnAttachServesBazelFromADiskWithNoRoomForTheArchives(t *testing.T) {
 	if st, err := gt.gate.Store(t.Context()); err != nil || st == nil {
 		t.Fatalf("Store = %v, %v", st, err)
 	}
-	if _, err := gt.gate.Archives(t.Context()); !errors.Is(err, store.ErrNoSpace) {
-		t.Fatalf("Archives = %v", err)
+	for name, tool := range map[string]toolArchives{"turbo": gt.gate.turbo(), "nx": gt.gate.nx()} {
+		if _, err := tool.Archives(t.Context()); !errors.Is(err, store.ErrNoSpace) {
+			t.Fatalf("%s's Archives = %v", name, err)
+		}
 	}
 	if mounts, _ := disk.count(); mounts != 1 || disk.renews != 0 {
 		t.Fatalf("%d mounts and %d renews", mounts, disk.renews)

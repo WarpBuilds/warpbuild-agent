@@ -24,6 +24,7 @@ type served struct {
 	opts      Options
 	port      string
 	turboPort string
+	nxPort    string
 	reports   chan Stats
 	cancel    context.CancelFunc
 	done      chan error
@@ -53,8 +54,11 @@ func startServeOn(t *testing.T, opts Options, disk cacheDisk) *served {
 	t.Cleanup(func() { s.stop(t) })
 	for _, f := range srv.fronts {
 		port, file := &s.port, portFile
-		if f.name == "Turborepo" {
+		switch f.name {
+		case "Turborepo":
 			port, file = &s.turboPort, turboPortFile
+		case "Nx":
+			port, file = &s.nxPort, nxPortFile
 		}
 		*port = strconv.Itoa(f.ln.Addr().(*net.TCPAddr).Port)
 		if b, err := os.ReadFile(filepath.Join(opts.RunDir, file)); err != nil || string(b) != *port+"\n" {

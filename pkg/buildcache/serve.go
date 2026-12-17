@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/loopback"
+	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/nx"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/reapi"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/turbo"
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -22,12 +24,13 @@ import (
 const (
 	ToolBazel = "bazel"
 	ToolTurbo = "turbo"
+	ToolNx    = "nx"
 
 	statsFile     = "stats.json"
 	portFile      = "port"
 	turboPortFile = "turbo-port"
+	nxPortFile    = "nx-port"
 
-	loopback   = "127.0.0.1"
 	writeEnv   = "WARPBUILD_BAZEL_CACHE_WRITE"
 	blockBegin = "# BEGIN warpbuild bazel cache"
 	blockNote  = "# Needs Bazel 6.3 or later. To turn this off, remove bazel.cache=true from runs-on."
@@ -68,13 +71,21 @@ type Options struct {
 	Tools []string
 }
 
+// knownTools are the build tools whose caches cache serve serves.
+var knownTools = []string{ToolBazel, ToolTurbo, ToolNx}
+
+// ToolNames lists the tools for a reader. The job's setup script finds a tool's name in the --tools help that holds it.
+func ToolNames() string {
+	return strings.Join(knownTools[:len(knownTools)-1], ", ") + " and " + knownTools[len(knownTools)-1]
+}
+
 func (o Options) tools() ([]string, error) {
 	if len(o.Tools) == 0 {
 		return []string{ToolBazel}, nil
 	}
 	for i, tool := range o.Tools {
-		if (tool != ToolBazel && tool != ToolTurbo) || slices.Contains(o.Tools[:i], tool) {
-			return nil, fmt.Errorf("cannot serve the caches of %q: the tools are %s and %s, each named once", o.Tools, ToolBazel, ToolTurbo)
+		if !slices.Contains(knownTools, tool) || slices.Contains(o.Tools[:i], tool) {
+			return nil, fmt.Errorf("cannot serve the caches of %q: the tools are %s, each named once", o.Tools, ToolNames())
 		}
 	}
 
@@ -145,8 +156,11 @@ func start(ctx context.Context, opts Options, disk cacheDisk, report func(Stats)
 	s := &server{served: make(chan error, len(tools)), gate: g, stats: stats, log: logger}
 	for _, tool := range tools {
 		open := bazelFront
-		if tool == ToolTurbo {
+		switch tool {
+		case ToolTurbo:
 			open = turboFront
+		case ToolNx:
+			open = nxFront
 		}
 		f, err := open(opts, g, stats)
 		if err != nil {
@@ -210,7 +224,21 @@ func turboFront(opts Options, g *gate, stats *counters) (front, error) {
 	if err != nil {
 		return front{}, err
 	}
-	srv := turbo.New(g, stats.turbo(), !opts.Writer).HTTP()
+
+	return httpFront("Turborepo", ln, turbo.New(g.turbo(), stats.turbo(), !opts.Writer).HTTP()), nil
+}
+
+// As for Turborepo, no token is asked for. The job's hook puts the port in NX_SELF_HOSTED_REMOTE_CACHE_SERVER.
+func nxFront(opts Options, g *gate, stats *counters) (front, error) {
+	ln, _, err := listenOn(opts.RunDir, nxPortFile)
+	if err != nil {
+		return front{}, err
+	}
+
+	return httpFront("Nx", ln, nx.New(g.nx(), stats.nx(), !opts.Writer).HTTP()), nil
+}
+
+func httpFront(name string, ln net.Listener, srv *http.Server) front {
 	serve := func(ln net.Listener) error {
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			return err
@@ -219,13 +247,13 @@ func turboFront(opts Options, g *gate, stats *counters) (front, error) {
 		return nil
 	}
 
-	return front{name: "Turborepo", ln: ln, serve: serve, stop: func() {
+	return front{name: name, ln: ln, serve: serve, stop: func() {
 		ctx, cancel := context.WithTimeout(context.Background(), stopGrace)
 		defer cancel()
 		if srv.Shutdown(ctx) != nil {
 			_ = srv.Close()
 		}
-	}}, nil
+	}}
 }
 
 // stop also waits for every front: a stop that got ahead of Serve leaves the listener to it, and a restart needs the
@@ -262,13 +290,13 @@ func (s *server) run(ctx context.Context) error {
 func listen(portPath string) (net.Listener, error) {
 	if b, err := os.ReadFile(portPath); err == nil {
 		if port, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && port > 0 {
-			if ln, err := net.Listen("tcp", net.JoinHostPort(loopback, strconv.Itoa(port))); err == nil {
+			if ln, err := net.Listen("tcp", net.JoinHostPort(loopback.Address, strconv.Itoa(port))); err == nil {
 				return ln, nil
 			}
 		}
 	}
 
-	return net.Listen("tcp", net.JoinHostPort(loopback, "0"))
+	return net.Listen("tcp", net.JoinHostPort(loopback.Address, "0"))
 }
 
 // The unit is Type=notify, so the setup script's systemctl start returns once this is sent.

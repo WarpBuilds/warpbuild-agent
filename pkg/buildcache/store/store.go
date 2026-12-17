@@ -28,9 +28,10 @@ var (
 )
 
 const (
-	// BazelDir and TurboDir are the stores' folders on a cache disk.
+	// BazelDir, TurboDir and NxDir are the stores' folders on a cache disk.
 	BazelDir = "bazel"
 	TurboDir = "turbo"
+	NxDir    = "nx"
 
 	acDir  = "ac"
 	casDir = "cas"
@@ -73,10 +74,11 @@ type Store struct {
 	readFile func(string) ([]byte, error)
 }
 
-// Caches are the stores on one cache disk. Turbo is nil on a disk with no room for its folders.
+// Caches are the stores on one cache disk. Turbo and Nx are nil on a disk with no room for their folders.
 type Caches struct {
 	Bazel *Store
 	Turbo *Archives
+	Nx    *Archives
 }
 
 // A test's stand-in for a disk with no room for a folder.
@@ -98,17 +100,28 @@ func OpenAll(mount string, failed func(error)) (*Caches, error) {
 	if err != nil {
 		return nil, err
 	}
-	turbo, err := openArchives(filepath.Join(mount, TurboDir), disk, os.Lstat)
-	switch {
-	// A disk that filled up before it had Turborepo's folders has no room to make them. That is no reason to make the
-	// disk again: Bazel's store is served, and Turborepo's is off until a job that saves has trimmed the disk.
-	case errors.Is(err, syscall.ENOSPC):
-		return &Caches{Bazel: bazel}, nil
-	case err != nil:
+	held := &reserved{}
+	turbo, err := openTool(filepath.Join(mount, TurboDir), disk, held)
+	if err != nil {
+		return nil, err
+	}
+	nx, err := openTool(filepath.Join(mount, NxDir), disk, held)
+	if err != nil {
 		return nil, err
 	}
 
-	return &Caches{Bazel: bazel, Turbo: turbo}, nil
+	return &Caches{Bazel: bazel, Turbo: turbo, Nx: nx}, nil
+}
+
+// A disk that filled up before it had a tool's folders has no room to make them. That is no reason to make the disk
+// again: the other stores are served, and the tool's is off until a job that saves has trimmed the disk.
+func openTool(root string, disk *health, held *reserved) (*Archives, error) {
+	a, err := openArchives(root, disk, held, os.Lstat)
+	if errors.Is(err, syscall.ENOSPC) {
+		return nil, nil
+	}
+
+	return a, err
 }
 
 func openWith(root string, failed func(error), lstat func(string) (fs.FileInfo, error)) (*Store, error) {

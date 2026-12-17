@@ -7,21 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
+	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/loopback"
 	"github.com/warpbuilds/warpbuild-agent/pkg/buildcache/store"
 )
 
 const (
 	artifacts = "/v8/artifacts"
-
-	loopback  = "127.0.0.1"
-	localhost = "localhost"
 
 	headerDuration  = "x-artifact-duration"
 	headerTag       = "x-artifact-tag"
@@ -81,15 +77,10 @@ func (s *Server) HTTP() *http.Server {
 	return &http.Server{Handler: local(mux), ReadHeaderTimeout: headerTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes}
 }
 
-// A web page that points its own name at 127.0.0.1 reaches the port, but its requests name its own site.
 func local(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.Host)
-		if err != nil {
-			host = r.Host
-		}
-		if host != loopback && !strings.EqualFold(host, localhost) {
-			refuse(w, http.StatusForbidden, "forbidden", "only requests to "+loopback+" or "+localhost+" are served")
+		if !loopback.Named(r) {
+			refuse(w, http.StatusForbidden, "forbidden", "only requests to "+loopback.Address+" or localhost are served")
 			return
 		}
 		next.ServeHTTP(w, r)
