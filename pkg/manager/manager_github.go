@@ -45,10 +45,10 @@ func (m *ghManager) StartRunner(ctx context.Context, opts *StartRunnerOptions) (
 		return nil, err
 	}
 
-	log.Logger().Infof("All environment variables: %v", m.Envs)
+	log.Logger().Infof("setting %d environment variables", len(m.Envs))
 
 	for _, env := range m.Envs {
-		log.Logger().Infof("setting env %s=%s", env.Key, env.Value)
+		log.Logger().Infof("setting env %s", env.Key)
 		os.Setenv(env.Key, env.Value)
 	}
 
