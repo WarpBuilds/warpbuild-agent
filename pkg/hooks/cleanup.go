@@ -66,7 +66,10 @@ func callCleanupHook(ctx context.Context, opts *manager.PostEndHookOptions) (*ht
 		return res, err
 	}
 
-	body, err := json.Marshal(map[string]string{"reason": opts.CleanupReason})
+	body, err := json.Marshal(struct {
+		Reason string `json:"reason"`
+		Detail string `json:"detail,omitempty"`
+	}{opts.CleanupReason, opts.CleanupDetail})
 	if err != nil {
 		return nil, err
 	}
