@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,14 @@ import (
 const (
 	Interval = 1 * time.Second
 )
+
+// Version is the version of warpbuild-agentd. cmd/agentd sets it from the version of its build.
+var Version = "dev"
+
+// UserAgent is the user agent of every call to the backend: the generated client's, then the version of the agent.
+func UserAgent() string {
+	return warpbuild.NewConfiguration().UserAgent + " warpbuild-agentd/" + Version
+}
 
 type StartAgentOptions struct {
 	Manager *ManagerOptions `json:"manager"`
@@ -85,7 +94,7 @@ func NewAgent(opts *AgentOptions) (IAgent, error) {
 	}
 
 	cfg.Servers[0].URL = opts.HostURL
-	cfg.UserAgent = "warpbuild-agent"
+	cfg.UserAgent = UserAgent()
 
 	wb := warpbuild.NewAPIClient(cfg)
 	return &agentImpl{
@@ -173,7 +182,7 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				continue
 			}
 
-			switch runnerApplication(allocationDetails) {
+			switch application := runnerApplication(allocationDetails); application {
 			case ProviderClaudeAgent:
 				if err := a.handleClaudeAgentAllocation(ctx, allocationDetails); err != nil {
 					return err
@@ -182,10 +191,12 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				if err := a.handleBuildkiteAllocation(ctx, opts, allocationDetails); err != nil {
 					return err
 				}
-			default:
+			case ProviderGithub:
 				if err := a.handleGithubAllocation(ctx, opts, allocationDetails); err != nil {
 					return err
 				}
+			default:
+				log.Logger().Warnf("assigned allocation has an unknown runner application %q; retrying in %s", application, Interval)
 			}
 
 		case <-ctx.Done():
@@ -196,11 +207,9 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 
 }
 
+// runnerApplication is GitHub when the value is empty, as from an old backend.
 func runnerApplication(details *warpbuild.CommonsRunnerInstanceAllocationDetails) Provider {
-	if details.RunnerApplication != nil {
-		return Provider(*details.RunnerApplication)
-	}
-	return ProviderGithub
+	return cmp.Or(Provider(details.GetRunnerApplication()), ProviderGithub)
 }
 
 func (a *agentImpl) handleGithubAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
