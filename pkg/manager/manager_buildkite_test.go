@@ -177,7 +177,7 @@ func TestBuildkiteJobEnds(t *testing.T) {
 	}{
 		{name: "the job passes", exit: "0", events: ran},
 		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
-		{name: "buildkite-agent fails", exit: "1", stderr: "first" + strings.Repeat("\n", buildkiteStderrTail) + "the last line \r\n\x1b[0m\n\n", events: failed("the_last_line")},
+		{name: "buildkite-agent fails", exit: "1", stderr: "first\n" + strings.Repeat(" ", buildkiteStderrTail) + "\nthe last line \r\n\x1b[0m\n\n", events: failed("the_last_line")},
 		{name: "a token with a colour code and a control character in it", exit: "1", stderr: "token bkct_01\x1b[31m23\a45 is revoked", events: failed("token_[REDACTED]_is_revoked")},
 		{name: "a token that the start of the tail cuts", exit: "1", stderr: "bkct_0123" + strings.Repeat("a", buildkiteStderrTail), events: append(slices.Clone(ran), "cleanup_reason=agent_failed")},
 		{name: "a last line longer than 300 characters", exit: "1", stderr: strings.Repeat("é", 301), events: failed(strings.Repeat("é", 300))},
