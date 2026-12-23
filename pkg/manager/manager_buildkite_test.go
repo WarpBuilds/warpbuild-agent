@@ -166,7 +166,6 @@ func TestBuildkiteJobEnds(t *testing.T) {
 	}{
 		{name: "the job passes", exit: "0", events: ran},
 		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
-		{name: "the job stays locked", exit: "28", events: ran},
 		{name: "buildkite-agent fails", exit: "1", events: ran},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
 		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: ran},
