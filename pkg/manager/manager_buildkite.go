@@ -43,6 +43,8 @@ const (
 	// With this reason, the backend can ask Buildkite whether the agent token is still valid.
 	cleanupReasonAgentFailed = "agent_failed"
 	maxCleanupDetail         = 300
+	// A job's steps can also write to the stderr file of buildkite-agent, so the read of it needs a limit.
+	buildkiteStderrTail = 64 << 10
 )
 
 var (
@@ -205,8 +207,8 @@ func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (c
 		return cleanupReasonJobNotAvailable, "", nil
 	default:
 		log.Logger().Errorf("buildkite: buildkite-agent exited with code %d: %v", code, err)
-		printed, err := os.ReadFile(b.StderrFile)
-		return cleanupReasonAgentFailed, cleanupDetailOf(string(printed)), err
+		tail, err := fileTail(b.StderrFile, buildkiteStderrTail)
+		return cleanupReasonAgentFailed, cleanupDetailOf(tail), err
 	}
 }
 
@@ -220,6 +222,26 @@ func cleanupDetailOf(text string) string {
 		text = string(runes[:maxCleanupDetail])
 	}
 	return strings.TrimSpace(text)
+}
+
+// fileTail gives the whole lines in the last size bytes of a file.
+func fileTail(name string, size int64) (string, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	start := max(info.Size()-size, 0)
+	tail, err := io.ReadAll(io.NewSectionReader(f, start, size))
+	if start > 0 {
+		// The first line is cut, and the rest of a cut token would pass the redaction.
+		_, tail, _ = bytes.Cut(tail, []byte("\n"))
+	}
+	return string(tail), err
 }
 
 func buildkiteCommand(ctx context.Context, b *BuildkiteOptions) *exec.Cmd {
