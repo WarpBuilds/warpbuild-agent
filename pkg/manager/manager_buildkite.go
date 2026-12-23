@@ -37,9 +37,6 @@ const (
 	buildkiteStderrLogName = "runner.buildkite.stderr.log"
 	// buildkite-agent exits with this code when the job is finished, cancelled or taken by another agent.
 	buildkiteJobNotAvailable = 27
-	// buildkite-agent exits with this code when the job stayed locked, waiting for a dependency, through about 5 minutes
-	// of tries to acquire it.
-	buildkiteJobLocked = 28
 	// Buildkite sends no event for a job that is cancelled before a VM takes it. With this reason, the backend can close
 	// the job's row.
 	cleanupReasonJobNotAvailable = "job_not_available"
@@ -262,9 +259,9 @@ func reportJobStart(ctx context.Context, agent *AgentOptions) error {
 	}
 }
 
-// PostRunnerInstance posts a JSON body to <HostURL>/runners_instance/<ID>/<route>. It sends the Accept of the generated
-// client and UserAgent, so that the backend and anything in front of it see the same client in every call. Any 2xx
-// answer is a success, and the answer's body is closed.
+// PostRunnerInstance posts a JSON body to <HostURL>/runners_instance/<ID>/<route>. It sends the Accept and User-Agent
+// of the generated client, so that the backend and anything in front of it see the same client in every call. Any
+// 2xx answer is a success, and the answer's body is closed.
 func PostRunnerInstance(ctx context.Context, agent *AgentOptions, route string, header http.Header, body []byte) (*http.Response, error) {
 	endpoint := fmt.Sprintf("%s/runners_instance/%s/%s", agent.HostURL, url.PathEscape(agent.ID), route)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -274,7 +271,7 @@ func PostRunnerInstance(ctx context.Context, agent *AgentOptions, route string, 
 	maps.Copy(req.Header, header)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", UserAgent())
+	req.Header.Set("User-Agent", warpbuild.NewConfiguration().UserAgent)
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err

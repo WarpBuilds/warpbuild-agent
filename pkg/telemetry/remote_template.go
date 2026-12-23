@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
-	"github.com/warpbuilds/warpbuild-agent/pkg/manager"
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
 )
 
@@ -70,7 +69,6 @@ func collectorValidator(collectorPath string) configValidator {
 func newAPIClient(hostURL string) *warpbuild.APIClient {
 	cfg := warpbuild.NewConfiguration()
 	cfg.Servers[0].URL = hostURL
-	cfg.UserAgent = manager.UserAgent()
 	cfg.AddDefaultHeader(telemetryContractHeader, strconv.Itoa(telemetryTemplateContract))
 	return warpbuild.NewAPIClient(cfg)
 }

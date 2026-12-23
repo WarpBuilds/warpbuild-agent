@@ -59,7 +59,7 @@ func TestCleanupCallbackReason(t *testing.T) {
 				CleanupDetail: tc.detail,
 			}))
 			require.Len(t, calls, 1)
-			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go warpbuild-agentd/dev", tc.contentType, tc.body}
+			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go", tc.contentType, tc.body}
 			assert.Equal(t, want, <-calls)
 		})
 	}

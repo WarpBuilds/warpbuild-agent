@@ -25,7 +25,6 @@ func init() {
 func NewWarpBuildClient(opts *manager.AgentOptions) *warpbuild.APIClient {
 	cfg := warpbuild.NewConfiguration()
 	cfg.Servers[0].URL = opts.HostURL
-	cfg.UserAgent = manager.UserAgent()
 	return warpbuild.NewAPIClient(cfg)
 }
 

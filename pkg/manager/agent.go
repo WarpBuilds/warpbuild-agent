@@ -16,14 +16,6 @@ const (
 	Interval = 1 * time.Second
 )
 
-// Version is the version of warpbuild-agentd. cmd/agentd sets it from the version of its build.
-var Version = "dev"
-
-// UserAgent is the user agent of every call to the backend: the generated client's, then the version of the agent.
-func UserAgent() string {
-	return warpbuild.NewConfiguration().UserAgent + " warpbuild-agentd/" + Version
-}
-
 type StartAgentOptions struct {
 	Manager *ManagerOptions `json:"manager"`
 }
@@ -94,7 +86,7 @@ func NewAgent(opts *AgentOptions) (IAgent, error) {
 	}
 
 	cfg.Servers[0].URL = opts.HostURL
-	cfg.UserAgent = UserAgent()
+	cfg.UserAgent = "warpbuild-agent"
 
 	wb := warpbuild.NewAPIClient(cfg)
 	return &agentImpl{

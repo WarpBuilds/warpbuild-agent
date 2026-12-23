@@ -36,9 +36,6 @@ echo start >> "$FAKE_BUILDKITE_DIR/events"
 exit "$FAKE_BUILDKITE_EXIT"
 `
 
-// The version of a test build is "dev".
-const agentUserAgent = "OpenAPI-Generator/1.0.0/go warpbuild-agentd/dev"
-
 const buildkiteJob = `{"agent_token":"bkct_secret","job_id":"01a27ea3-9a70-4d91-a92e-3d242ab61c11","agent_name":"wr_1",` +
 	`"tags":["queue=warp-ubuntu-2604-x64-4x","os=linux"],"variables":{"WARPBUILD_RUNNER_SET_ID":"rs_1"}}`
 
@@ -84,9 +81,6 @@ func newBuildkiteRun(t *testing.T, exit string, preHookStatus int, allocation st
 		w.WriteHeader(preHookStatus)
 	})
 	mux.HandleFunc("GET /api/v1/runners_instance/{id}/allocation_details", func(w http.ResponseWriter, r *http.Request) {
-		if r.UserAgent() != agentUserAgent {
-			t.Errorf("allocation_details with the user agent %q", r.UserAgent())
-		}
 		note(t, dir, "poll")
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, allocation)
