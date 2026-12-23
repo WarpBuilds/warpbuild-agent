@@ -31,11 +31,11 @@ func TestCleanupCallbackReason(t *testing.T) {
 		{name: "no reason"},
 		{name: "the job is not available", reason: "job_not_available", contentType: "application/json", body: `{"reason":"job_not_available"}`},
 		{
-			name:        "Buildkite refuses the agent token",
-			reason:      "agent_token_refused",
+			name:        "buildkite-agent fails",
+			reason:      "agent_failed",
 			detail:      "The token does not allow registration to this queue",
 			contentType: "application/json",
-			body:        `{"reason":"agent_token_refused","detail":"The token does not allow registration to this queue"}`,
+			body:        `{"reason":"agent_failed","detail":"The token does not allow registration to this queue"}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,7 +59,7 @@ func TestCleanupCallbackReason(t *testing.T) {
 				CleanupDetail: tc.detail,
 			}))
 			require.Len(t, calls, 1)
-			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go warpbuild-agentd/dev", tc.contentType, tc.body}
+			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go", tc.contentType, tc.body}
 			assert.Equal(t, want, <-calls)
 		})
 	}

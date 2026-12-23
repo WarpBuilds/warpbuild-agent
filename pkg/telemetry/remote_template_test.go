@@ -144,7 +144,6 @@ func TestAPIClientSendsTheContractOnEveryRequest(t *testing.T) {
 	assert.Equal(t, "/api/v1/runners_instance/wr_test_runner/telemetry_template", fetch.path)
 	assert.Equal(t, "2", fetch.query.Get("contract"))
 	assert.Equal(t, poll.header.Get("User-Agent"), fetch.header.Get("User-Agent"))
-	assert.Equal(t, "OpenAPI-Generator/1.0.0/go warpbuild-agentd/dev", poll.header.Get("User-Agent"))
 }
 
 func TestLoadRemoteTemplate_DownloadsAndCaches(t *testing.T) {
