@@ -18,7 +18,7 @@ type PostEndHookOptions struct {
 	ManagerOptions     *ManagerOptions     `json:"manager_options"`
 	// CleanupReason, if set, tells the backend in the cleanup call why the runner ended.
 	CleanupReason string `json:"cleanup_reason,omitempty"`
-	// CleanupDetail, if set, goes with CleanupReason: the words of the service that ended the runner.
+	// CleanupDetail, if set, goes with CleanupReason: the error that ended the runner, with no secret in it.
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
 }
 

@@ -20,7 +20,7 @@ import (
 )
 
 // It notes its arguments, its environment and its start, prints $FAKE_BUILDKITE_STDERR (or "err") on stderr, and exits
-// with the code the test chose. With "wait" it runs until it gets SIGQUIT.
+// with the code the test chose. With "wait" it runs until it gets SIGQUIT, and with "killed" a signal stops it.
 const fakeBuildkiteAgent = `#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_BUILDKITE_DIR/args"
 env > "$FAKE_BUILDKITE_DIR/env"
@@ -32,6 +32,7 @@ if [ "$FAKE_BUILDKITE_EXIT" = wait ]; then
   while :; do sleep 0.1; done
 fi
 echo start >> "$FAKE_BUILDKITE_DIR/events"
+[ "$FAKE_BUILDKITE_EXIT" = killed ] && kill -9 $$
 exit "$FAKE_BUILDKITE_EXIT"
 `
 
@@ -135,8 +136,8 @@ func (h notingHook) PostEndHook(_ context.Context, opts *PostEndHookOptions) err
 		note(h.t, h.dir, "cleanup_reason="+opts.CleanupReason)
 	}
 	if opts.CleanupDetail != "" {
-		// An event is one word.
-		note(h.t, h.dir, "cleanup_detail="+strings.ReplaceAll(opts.CleanupDetail, " ", "_"))
+		// An event is one word, and the folder has a different name in each run.
+		note(h.t, h.dir, "cleanup_detail="+strings.NewReplacer(" ", "_", h.dir, "$DIR").Replace(opts.CleanupDetail))
 	}
 	return nil
 }
@@ -156,11 +157,15 @@ func (r *buildkiteRun) handle(ctx context.Context, job string) error {
 }
 
 // Every end of a job reaches the cleanup callback and the exit file, so that the VM is deleted and a restarted agent
-// does not take the job again. Only a job that is no longer available and an agent token that Buildkite refuses give
-// the cleanup callback a reason. A block without a job id or an agent token starts nothing: without a job id,
-// buildkite-agent would take any job of its queue.
+// does not take the job again. The cleanup callback gets a reason when the job is no longer available and when
+// buildkite-agent fails, then with the last line of its stderr: at most 300 printable characters, with no Buildkite
+// token in them. A block without a job id or an agent token starts nothing: without a job id, buildkite-agent would take
+// any job of its queue.
 func TestBuildkiteJobEnds(t *testing.T) {
 	ran := []string{"pre_hook", "start", "post_end"}
+	failed := func(detail string) []string {
+		return append(slices.Clone(ran), "cleanup_reason=agent_failed", "cleanup_detail="+detail)
+	}
 	for _, tc := range []struct {
 		name          string
 		exit          string
@@ -172,26 +177,14 @@ func TestBuildkiteJobEnds(t *testing.T) {
 	}{
 		{name: "the job passes", exit: "0", events: ran},
 		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
-		{name: "the job stays locked", exit: "28", events: ran},
-		{name: "buildkite-agent fails", exit: "1", events: ran},
-		{
-			name:   "Buildkite refuses the agent token",
-			exit:   "1",
-			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 401 Unauthorized: The token does not allow registration to this queue",
-			events: []string{"pre_hook", "start", "post_end", "cleanup_reason=agent_token_refused", "cleanup_detail=The_token_does_not_allow_registration_to_this_queue"},
-		},
-		{
-			name: "a refused line before the last 4 KiB of stderr",
-			exit: "1",
-			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 401 Unauthorized: The token does not allow registration to this queue\n" +
-				strings.Repeat("2026-12-16 20:05:00 WARN   POST https://agent-edge.buildkite.com/v3/register: 503 Service Unavailable\n", 60) +
-				"buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: 503 Service Unavailable",
-			events: ran,
-		},
+		{name: "buildkite-agent fails", exit: "1", stderr: "first\nthe last line \r\n\x1b[0m\n\n", events: failed("the_last_line")},
+		{name: "a token with a colour code and a control character in it", exit: "1", stderr: "token bkct_01\x1b[31m23\a45 is revoked", events: failed("token_[REDACTED]_is_revoked")},
+		{name: "a last line longer than 300 characters", exit: "1", stderr: strings.Repeat("é", 301), events: failed(strings.Repeat("é", 300))},
+		{name: "a signal stops buildkite-agent, which printed nothing", exit: "killed", stderr: "\n", events: append(slices.Clone(ran), "cleanup_reason=agent_failed")},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
 		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: ran},
 		{name: "the backend refuses the pre_hook", exit: "0", preHookStatus: http.StatusInternalServerError, events: []string{"pre_hook", "post_end"}},
-		{name: "buildkite-agent is not installed", events: []string{"post_end"}},
+		{name: "buildkite-agent is not installed", events: []string{"post_end", "cleanup_reason=agent_failed", "cleanup_detail=buildkite-agent_is_not_installed:_stat_$DIR/buildkite-agent:_no_such_file_or_directory"}},
 		{name: "the block has no job id", exit: "0", job: `{"agent_token":"bkct_secret","agent_name":"wr_1"}`},
 		{name: "the block has no agent token", exit: "0", job: `{"job_id":"01a27ea3-9a70-4d91-a92e-3d242ab61c11","agent_name":"wr_1"}`},
 	} {
@@ -225,63 +218,6 @@ func TestBuildkiteJobEnds(t *testing.T) {
 			var exitFile ExitFile
 			if err != nil || json.Unmarshal(data, &exitFile) != nil || exitFile.MachineState != RunnerMachineStateDirty {
 				t.Fatalf("exit file %q: %v", data, err)
-			}
-		})
-	}
-}
-
-// buildkite-agent prints the error that stops it as its last line on stderr. Only a refused registration (401 or 403)
-// is an agent token that Buildkite refused, and only when buildkite-agent ended with a code that is not 0 and not 27.
-// The detail is Buildkite's text: one line of at most 200 printable characters, with no Buildkite token in it.
-func TestBuildkiteTokenRefused(t *testing.T) {
-	const register = "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/register: "
-	for _, tc := range []struct {
-		name   string
-		exit   int
-		stderr string
-		reason string
-		detail string
-	}{
-		{
-			name:   "the token does not allow the queue",
-			exit:   1,
-			stderr: "2026-12-16 20:05:00 INFO   Registering agent with Buildkite...\n" + register + "401 Unauthorized: The token does not allow registration to this queue\n",
-			reason: "agent_token_refused",
-			detail: "The token does not allow registration to this queue",
-		},
-		{name: "a 403 with no text", exit: 1, stderr: register + "403 Forbidden\n", reason: "agent_token_refused"},
-		{
-			name:   "a 401 from a call after the registration",
-			exit:   1,
-			stderr: "buildkite-agent: fatal: POST https://agent-edge.buildkite.com/v3/connect: 401 Unauthorized: Invalid access token\n",
-		},
-		{name: "a registration that fails with a different status", exit: 1, stderr: register + "503 Service Unavailable\n"},
-		{name: "exit code 0 gives no reason", exit: 0, stderr: register + "401 Unauthorized: x\n"},
-		{
-			name:   "a job that is no longer available wins over a refused line",
-			exit:   27,
-			stderr: register + "401 Unauthorized: x\n",
-			reason: "job_not_available",
-		},
-		{
-			name:   "a token on the line, split by a control character",
-			exit:   1,
-			stderr: register + "401 Unauthorized: The token bkct_0123\x1b456789abcdef is revoked\r\n",
-			reason: "agent_token_refused",
-			detail: "The token [REDACTED] is revoked",
-		},
-		{
-			name:   "a text longer than 200 characters",
-			exit:   1,
-			stderr: register + "401 Unauthorized: " + strings.Repeat("é", 201) + "\n",
-			reason: "agent_token_refused",
-			detail: strings.Repeat("é", 200),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reason, detail := buildkiteCleanup(tc.exit, []byte(tc.stderr))
-			if reason != tc.reason || detail != tc.detail {
-				t.Fatalf("reason %q, detail %q; want %q, %q", reason, detail, tc.reason, tc.detail)
 			}
 		})
 	}
