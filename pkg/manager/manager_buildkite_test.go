@@ -305,43 +305,52 @@ func TestBuildkiteLogHasNoValues(t *testing.T) {
 }
 
 // Only runner_application "buildkite" starts buildkite-agent, also when another application's allocation carries a
-// Buildkite block.
+// Buildkite block. An empty application, from an old backend, takes the GitHub path. An application that the agent
+// does not know takes no path, and the agent polls again.
 func TestBuildkiteDispatch(t *testing.T) {
+	const githubPath = "assigned allocation missing GitHub runner application details"
 	for _, tc := range []struct {
 		application string
 		started     bool
 		err         string
+		logs        string
 	}{
 		{application: "buildkite", started: true},
-		{application: "github"},
+		{application: "github", logs: githubPath},
+		{application: "", logs: githubPath},
 		{application: "claude_agent", err: "missing claude_agent_application_details"},
+		{application: "gitlab", logs: "assigned allocation has an unknown runner application"},
 	} {
-		t.Run(tc.application, func(t *testing.T) {
+		t.Run(cmp.Or(tc.application, "no application"), func(t *testing.T) {
 			allocation := `{"status":"assigned","runner_application":"` + tc.application + `","buildkite_application_details":` + buildkiteJob + `}`
 			run := newBuildkiteRun(t, "0", http.StatusOK, allocation)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- run.agent.StartAgent(ctx, run.opts) }()
-			// A handler that keeps polling has passed the job by.
 			var err error
-		wait:
-			for {
-				select {
-				case err = <-done:
-					break wait
-				case <-time.After(10 * time.Millisecond):
-					events := run.events()
-					if slices.Contains(events, "post_end") || strings.Count(strings.Join(events, " "), "poll") >= 2 {
-						cancel()
+			out := logged(t, func() {
+				go func() { done <- run.agent.StartAgent(ctx, run.opts) }()
+				// A handler that keeps polling has passed the job by.
+				for {
+					select {
+					case err = <-done:
+						return
+					case <-time.After(10 * time.Millisecond):
+						events := run.events()
+						if slices.Contains(events, "post_end") || strings.Count(strings.Join(events, " "), "poll") >= 2 {
+							cancel()
+						}
 					}
 				}
-			}
+			})
 			if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
 				t.Fatalf("StartAgent: %v, want %q", err, tc.err)
 			}
 			if started := slices.Contains(run.events(), "start"); started != tc.started {
 				t.Fatalf("started %v, events %q", started, run.events())
+			}
+			if !strings.Contains(out, tc.logs) {
+				t.Fatalf("the log lacks %q", tc.logs)
 			}
 		})
 	}

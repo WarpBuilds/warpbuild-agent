@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -173,7 +174,7 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				continue
 			}
 
-			switch runnerApplication(allocationDetails) {
+			switch application := runnerApplication(allocationDetails); application {
 			case ProviderClaudeAgent:
 				if err := a.handleClaudeAgentAllocation(ctx, allocationDetails); err != nil {
 					return err
@@ -182,10 +183,12 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 				if err := a.handleBuildkiteAllocation(ctx, opts, allocationDetails); err != nil {
 					return err
 				}
-			default:
+			case ProviderGithub:
 				if err := a.handleGithubAllocation(ctx, opts, allocationDetails); err != nil {
 					return err
 				}
+			default:
+				log.Logger().Warnf("assigned allocation has an unknown runner application %q; retrying in %s", application, Interval)
 			}
 
 		case <-ctx.Done():
@@ -196,11 +199,9 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 
 }
 
+// runnerApplication is GitHub when the value is empty, as from an old backend.
 func runnerApplication(details *warpbuild.CommonsRunnerInstanceAllocationDetails) Provider {
-	if details.RunnerApplication != nil {
-		return Provider(*details.RunnerApplication)
-	}
-	return ProviderGithub
+	return cmp.Or(Provider(details.GetRunnerApplication()), ProviderGithub)
 }
 
 func (a *agentImpl) handleGithubAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
