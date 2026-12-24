@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -39,6 +40,11 @@ const (
 	// Buildkite sends no event for a job that is cancelled before a VM takes it. With this reason, the backend can close
 	// the job's row.
 	cleanupReasonJobNotAvailable = "job_not_available"
+	// With this reason, the backend can ask Buildkite whether the agent token is still valid.
+	cleanupReasonAgentFailed = "agent_failed"
+	maxCleanupDetail         = 300
+	// A job's steps can also write to the stderr file of buildkite-agent, so the read of it needs a limit.
+	buildkiteStderrTail = 64 << 10
 )
 
 var (
@@ -56,6 +62,10 @@ var (
 	preHookRetry = 2 * time.Second
 	// By default, buildkite-agent gives a cancelled job 10 seconds to stop and 5 more to send its log.
 	buildkiteStopWait = 30 * time.Second
+	// unprintable matches colour codes, and the characters other than a line feed that unicode.IsPrint rejects.
+	unprintable = regexp.MustCompile(`\x1b\[[\d;]*m|[^\pL\pM\pN\pP\pS \n]`)
+	// Buildkite's tokens start with "bk", a few letters and "_", such as bkct_ for a cluster agent token.
+	buildkiteToken = regexp.MustCompile(`bk[a-z]+_[\w.-]*`)
 )
 
 func (a *agentImpl) handleBuildkiteAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
@@ -120,13 +130,13 @@ func newBuildkiteManager(opts *ManagerOptions) IManager {
 // StartRunner runs buildkite-agent for one job. Every end of the job is a completed run: an agent that started again
 // would get the same job.
 func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOptions) (*StartRunnerOutput, error) {
-	reason, err := m.run(ctx, opts)
+	reason, detail, err := m.run(ctx, opts)
 	if err != nil {
 		log.Logger().Errorf("buildkite: %v", err)
 	}
 
 	for _, hook := range GetHooks[IPostEndHook]() {
-		if err := hook.PostEndHook(ctx, &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts, CleanupReason: reason}); err != nil {
+		if err := hook.PostEndHook(ctx, &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts, CleanupReason: reason, CleanupDetail: detail}); err != nil {
 			log.Logger().Errorf("error running post-end hook %s: %v", hook.HookID(), err)
 		}
 	}
@@ -134,36 +144,37 @@ func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOpt
 	return &StartRunnerOutput{RunCompletedSuccessfully: true}, nil
 }
 
-func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (cleanupReason string, err error) {
+func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (cleanupReason, cleanupDetail string, err error) {
 	b := m.opts.Buildkite
 	if _, err := os.Stat(b.Binary); err != nil {
-		return "", fmt.Errorf("buildkite-agent is not installed: %w", err)
+		err = fmt.Errorf("buildkite-agent is not installed: %w", err)
+		return cleanupReasonAgentFailed, cleanupDetailOf(err.Error()), err
 	}
 	for _, dir := range []string{b.BuildPath, b.PluginsPath, filepath.Dir(b.StdoutFile)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	stdout, err := openFile(b.StdoutFile)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer stdout.Close()
 	stderr, err := openFile(b.StderrFile)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer stderr.Close()
 
 	for _, hook := range GetHooks[IPreStartHook]() {
 		if err := hook.PreStartHook(ctx, &PreStartHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts}); err != nil {
-			return "", fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
+			return "", "", fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
 		}
 	}
 
 	// A job that is not started stays in Buildkite's queue, and the backend starts a new VM for it.
 	if err := reportJobStart(ctx, opts.AgentOptions); err != nil {
-		return "", fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
+		return "", "", fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
 	}
 
 	cmd := buildkiteCommand(ctx, b)
@@ -184,18 +195,53 @@ func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (c
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
 	err = cmd.Run()
 	if cmd.ProcessState == nil {
-		return "", fmt.Errorf("could not start buildkite-agent: %w", err)
+		err = fmt.Errorf("could not start buildkite-agent: %w", err)
+		return cleanupReasonAgentFailed, cleanupDetailOf(err.Error()), err
 	}
 	switch code := cmd.ProcessState.ExitCode(); code {
 	case 0:
 		log.Logger().Infof("buildkite: buildkite-agent exited with code 0")
+		return "", "", nil
 	case buildkiteJobNotAvailable:
 		log.Logger().Infof("buildkite: buildkite-agent exited with code %d: job %s is no longer available", code, b.Job.GetJobId())
-		return cleanupReasonJobNotAvailable, nil
+		return cleanupReasonJobNotAvailable, "", nil
 	default:
 		log.Logger().Errorf("buildkite: buildkite-agent exited with code %d: %v", code, err)
+		tail, err := fileTail(b.StderrFile, buildkiteStderrTail)
+		return cleanupReasonAgentFailed, cleanupDetailOf(tail), err
 	}
-	return "", nil
+}
+
+// cleanupDetailOf gives the last line of text that is not empty, with only printable characters and no Buildkite token.
+func cleanupDetailOf(text string) string {
+	// Control characters go first, so that one cannot split a token and keep a part of it from the redaction.
+	text = strings.TrimSpace(unprintable.ReplaceAllString(text, ""))
+	text = text[strings.LastIndexByte(text, '\n')+1:]
+	text = buildkiteToken.ReplaceAllString(text, "[REDACTED]")
+	if runes := []rune(text); len(runes) > maxCleanupDetail {
+		text = string(runes[:maxCleanupDetail])
+	}
+	return strings.TrimSpace(text)
+}
+
+// fileTail gives the whole lines in the last size bytes of a file.
+func fileTail(name string, size int64) (string, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	start := max(info.Size()-size, 0)
+	tail, err := io.ReadAll(io.NewSectionReader(f, start, size))
+	if start > 0 {
+		// The first line is cut, and the rest of a cut token would pass the redaction.
+		_, tail, _ = bytes.Cut(tail, []byte("\n"))
+	}
+	return string(tail), err
 }
 
 func buildkiteCommand(ctx context.Context, b *BuildkiteOptions) *exec.Cmd {
