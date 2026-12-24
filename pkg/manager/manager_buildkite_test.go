@@ -129,8 +129,11 @@ type notingHook struct {
 
 func (notingHook) HookID() string { return CLEANUP_CALLBACK_HOOK }
 
-func (h notingHook) PostEndHook(context.Context, *PostEndHookOptions) error {
+func (h notingHook) PostEndHook(_ context.Context, opts *PostEndHookOptions) error {
 	note(h.t, h.dir, "post_end")
+	if opts.CleanupReason != "" {
+		note(h.t, h.dir, "cleanup_reason="+opts.CleanupReason)
+	}
 	return nil
 }
 
@@ -149,8 +152,8 @@ func (r *buildkiteRun) handle(ctx context.Context, job string) error {
 }
 
 // Every end of a job reaches the cleanup callback and the exit file, so that the VM is deleted and a restarted agent
-// does not take the job again. A block without a job id or an agent token starts nothing: without a job id,
-// buildkite-agent would take any job of its queue.
+// does not take the job again. Only a job that is no longer available gives the cleanup callback a reason. A block
+// without a job id or an agent token starts nothing: without a job id, buildkite-agent would take any job of its queue.
 func TestBuildkiteJobEnds(t *testing.T) {
 	ran := []string{"pre_hook", "start", "post_end"}
 	for _, tc := range []struct {
@@ -162,7 +165,7 @@ func TestBuildkiteJobEnds(t *testing.T) {
 		events        []string
 	}{
 		{name: "the job passes", exit: "0", events: ran},
-		{name: "the job is no longer available", exit: "27", events: ran},
+		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
 		{name: "buildkite-agent fails", exit: "1", events: ran},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
 		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: ran},
