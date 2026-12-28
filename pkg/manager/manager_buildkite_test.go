@@ -66,7 +66,7 @@ func newBuildkiteRun(t *testing.T, exit string, preHookStatus int, allocation st
 	setForTest(t, &buildkiteAgent, binary)
 	setForTest(t, &preHookWait, 200*time.Millisecond)
 	setForTest(t, &preHookRetry, 20*time.Millisecond)
-	setForTest(t, &hooks, []any{notingHook{t, dir}})
+	setForTest(t, &hooks, []any{notingHook{t, dir, time.Now()}})
 	t.Setenv("HOME", run.home)
 	t.Setenv("FAKE_BUILDKITE_DIR", dir)
 	t.Setenv("FAKE_BUILDKITE_EXIT", exit)
@@ -124,14 +124,21 @@ func note(t *testing.T, dir, event string) {
 }
 
 type notingHook struct {
-	t   *testing.T
-	dir string
+	t         *testing.T
+	dir       string
+	beforeRun time.Time
 }
 
 func (notingHook) HookID() string { return CLEANUP_CALLBACK_HOOK }
 
 func (h notingHook) PostEndHook(_ context.Context, opts *PostEndHookOptions) error {
 	note(h.t, h.dir, "post_end")
+	if at := opts.BuildkiteAgentExitedAt; !at.IsZero() {
+		if at.Before(h.beforeRun) || at.After(time.Now()) {
+			h.t.Errorf("buildkite-agent exit time %v is outside the run", at)
+		}
+		note(h.t, h.dir, "agent_exited_at")
+	}
 	if opts.CleanupReason != "" {
 		note(h.t, h.dir, "cleanup_reason="+opts.CleanupReason)
 	}
@@ -163,6 +170,7 @@ func (r *buildkiteRun) handle(ctx context.Context, job string) error {
 // any job of its queue.
 func TestBuildkiteJobEnds(t *testing.T) {
 	ran := []string{"pre_hook", "start", "post_end"}
+	exited := append(slices.Clone(ran), "agent_exited_at")
 	failed := func(detail string) []string {
 		return append(slices.Clone(ran), "cleanup_reason=agent_failed", "cleanup_detail="+detail)
 	}
@@ -175,7 +183,7 @@ func TestBuildkiteJobEnds(t *testing.T) {
 		stop          bool
 		events        []string
 	}{
-		{name: "the job passes", exit: "0", events: ran},
+		{name: "buildkite-agent exits normally", exit: "0", events: exited},
 		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
 		{name: "buildkite-agent fails", exit: "1", stderr: "first\n" + strings.Repeat(" ", buildkiteStderrTail) + "\nthe last line \r\n\x1b[0m\n\n", events: failed("the_last_line")},
 		{name: "a token with a colour code and a control character in it", exit: "1", stderr: "token bkct_01\x1b[31m23\a45 is revoked", events: failed("token_[REDACTED]_is_revoked")},
@@ -183,7 +191,7 @@ func TestBuildkiteJobEnds(t *testing.T) {
 		{name: "a last line longer than 300 characters", exit: "1", stderr: strings.Repeat("é", 301), events: failed(strings.Repeat("é", 300))},
 		{name: "a signal stops buildkite-agent, which printed nothing", exit: "killed", stderr: "\n", events: append(slices.Clone(ran), "cleanup_reason=agent_failed")},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
-		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: ran},
+		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: exited},
 		{name: "the backend refuses the pre_hook", exit: "0", preHookStatus: http.StatusInternalServerError, events: []string{"pre_hook", "post_end"}},
 		{name: "buildkite-agent is not installed", events: []string{"post_end", "cleanup_reason=agent_failed", "cleanup_detail=buildkite-agent_is_not_installed:_stat_$DIR/buildkite-agent:_no_such_file_or_directory"}},
 		{name: "the block has no job id", exit: "0", job: `{"agent_token":"bkct_secret","agent_name":"wr_1"}`},

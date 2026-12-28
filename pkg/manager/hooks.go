@@ -1,6 +1,9 @@
 package manager
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type PreStartHookOptions struct {
 	StartRunnerOptions *StartRunnerOptions `json:"start_runner_options"`
@@ -20,6 +23,8 @@ type PostEndHookOptions struct {
 	CleanupReason string `json:"cleanup_reason,omitempty"`
 	// CleanupDetail, if set, goes with CleanupReason: the error that ended the runner, with no secret in it.
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
+	// BuildkiteAgentExitedAt records a normal agent exit. The job itself can still have failed.
+	BuildkiteAgentExitedAt time.Time `json:"buildkite_agent_exited_at,omitzero"`
 }
 
 type IPostEndHook interface {

@@ -18,17 +18,23 @@ type cleanupCall struct {
 	method, path, secret, accept, userAgent, contentType, body string
 }
 
-// A reason, with its detail if there is one, goes to the backend as a JSON body. Without a reason, the cleanup call has
-// no body and no Content-Type, so that every backend version accepts it. Both calls show the backend the same client.
+// A cleanup call without a reason or an exit time keeps the original empty body and no Content-Type.
 func TestCleanupCallbackReason(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		reason      string
 		detail      string
+		exitedAt    time.Time
 		contentType string
 		body        string
 	}{
-		{name: "no reason"},
+		{name: "no reason or exit time"},
+		{
+			name:        "a normal Buildkite agent exit sends the original exit time without a reason",
+			exitedAt:    time.Date(2026, 12, 16, 9, 15, 2, 123000000, time.UTC),
+			contentType: "application/json",
+			body:        `{"buildkite_agent_exited_at":"2026-12-16T09:15:02.123Z"}`,
+		},
 		{name: "the job is not available", reason: "job_not_available", contentType: "application/json", body: `{"reason":"job_not_available"}`},
 		{
 			name:        "buildkite-agent fails",
@@ -55,8 +61,9 @@ func TestCleanupCallbackReason(t *testing.T) {
 				StartRunnerOptions: &manager.StartRunnerOptions{AgentOptions: &manager.AgentOptions{
 					ID: "wr_1", HostURL: backend.URL + "/api/v1", PollingSecret: "poll",
 				}},
-				CleanupReason: tc.reason,
-				CleanupDetail: tc.detail,
+				CleanupReason:          tc.reason,
+				CleanupDetail:          tc.detail,
+				BuildkiteAgentExitedAt: tc.exitedAt,
 			}))
 			require.Len(t, calls, 1)
 			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go", tc.contentType, tc.body}
