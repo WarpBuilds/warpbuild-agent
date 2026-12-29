@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -284,6 +285,101 @@ func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(run.logs, name)); err != nil || string(got) != want {
 			t.Errorf("%s: %q, %v", name, got, err)
 		}
+	}
+}
+
+func TestBuildkiteJobToken(t *testing.T) {
+	const jobID = "01a27ea3-9a70-4d91-a92e-3d242ab61c11"
+	const token = "bkjat_test.abc-def"
+	allocation := strings.Replace(buildkiteJob, `"agent_token":"bkct_secret"`, `"job_token_required":true,"launch_attempt":0`, 1)
+	response := func(id, value string, expiry time.Time) string {
+		return fmt.Sprintf(`{"buildkite_job_id":%q,"buildkite_job_acquisition_token":%q,"buildkite_token_expires_at":%q}`, id, value, expiry.Format(time.RFC3339))
+	}
+	expires := time.Now().Add(15 * time.Minute)
+	valid := response(jobID, token, expires)
+	for _, tc := range []struct {
+		name      string
+		job       string
+		statuses  []int
+		body      string
+		exit      string
+		attempt   int
+		wantStart bool
+	}{
+		{name: "retry the same assignment after throttling and a transient failure", statuses: []int{429, 503, 200}, body: valid, wantStart: true},
+		{name: "rejected acquisition does not cancel the job", statuses: []int{200}, body: valid, exit: "27", wantStart: true},
+		{name: "a later launch uses its attempt and redacts the token on failure", statuses: []int{200}, body: valid, attempt: 2, exit: "1", wantStart: true},
+		{name: "refuse a mixed credential", job: strings.Replace(allocation, `"launch_attempt":0`, `"launch_attempt":0,"agent_token":"bkct_secret"`, 1)},
+		{name: "an omitted attempt is not attempt zero", job: strings.Replace(allocation, `,"launch_attempt":0`, "", 1)},
+		{name: "do not retry a refused claim", statuses: []int{409}},
+		{name: "an old pre_hook cannot supply a credential", statuses: []int{204}},
+		{name: "refuse a token for a different job", statuses: []int{200}, body: response("other-job", token, expires)},
+		{name: "refuse a cluster token", statuses: []int{200}, body: response(jobID, "bkct_secret", expires)},
+		{name: "reject malformed expiry without logging it", statuses: []int{200}, body: strings.Replace(valid, expires.Format(time.RFC3339), "private-error-text", 1)},
+		{name: "refuse an expired token", statuses: []int{200}, body: response(jobID, token, time.Now().Add(-time.Minute))},
+		{name: "refuse an oversized response even if it starts with valid JSON", statuses: []int{200}, body: valid + strings.Repeat(" ", 64<<10)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newBuildkiteRun(t, cmp.Or(tc.exit, "0"), http.StatusOK, "")
+			setForTest(t, &preHookWait, 2*time.Second)
+			t.Setenv("FAKE_BUILDKITE_STDERR", "failed with "+token)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := int(calls.Add(1)) - 1
+				if i >= len(tc.statuses) {
+					t.Error("unexpected pre_hook request")
+					w.WriteHeader(409)
+					return
+				}
+				var request struct {
+					JobID   string `json:"buildkite_job_id"`
+					Attempt *int   `json:"buildkite_launch_attempt"`
+				}
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/runners_instance/wr_1/pre_hook" ||
+					r.Header.Get("Authorization") != "Bearer verify-token" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+					request.JobID != jobID || request.Attempt == nil || *request.Attempt != tc.attempt {
+					t.Error("the claim did not identify this VM, job and launch")
+				}
+				w.WriteHeader(tc.statuses[i])
+				if tc.statuses[i] >= 400 {
+					fmt.Fprint(w, "private-error-text ", token)
+					return
+				}
+				fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			run.agent.opts.HostURL = server.URL + "/api/v1"
+			job := strings.Replace(cmp.Or(tc.job, allocation), `"launch_attempt":0`, fmt.Sprintf(`"launch_attempt":%d`, tc.attempt), 1)
+			logs := logged(t, func() {
+				if err := run.handle(t.Context(), job); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if int(calls.Load()) != len(tc.statuses) {
+				t.Errorf("got %d requests, want %d", calls.Load(), len(tc.statuses))
+			}
+			events := run.events()
+			if slices.Contains(events, "start") != tc.wantStart || !slices.Contains(events, "post_end") || slices.Contains(events, "cleanup_reason=job_not_available") {
+				t.Error("unexpected launch or cleanup")
+			}
+			if tc.exit == "1" && !slices.Contains(events, "cleanup_detail=failed_with_[REDACTED]") {
+				t.Error("expected a sanitized cleanup detail")
+			}
+			if tc.wantStart {
+				env, _ := os.ReadFile(filepath.Join(run.dir, "env"))
+				if !slices.Contains(strings.Split(string(env), "\n"), "BUILDKITE_AGENT_TOKEN="+token) {
+					t.Error("buildkite-agent did not receive its job token")
+				}
+			}
+			args, _ := os.ReadFile(filepath.Join(run.dir, "args"))
+			state, _ := os.ReadFile(run.agent.exitFileLocation)
+			exposed := logs + string(args) + string(state) + strings.Join(events, " ") + os.Getenv("BUILDKITE_AGENT_TOKEN")
+			for _, secret := range []string{token, "bkct_secret", "verify-token", "private-error-text"} {
+				if strings.Contains(exposed, secret) {
+					t.Error("the credential or response text escaped the child environment")
+				}
+			}
+		})
 	}
 }
 

@@ -23,6 +23,8 @@ type CommonsBuildkiteApplicationDetails struct {
 	AgentName *string `json:"agent_name,omitempty"`
 	AgentToken *string `json:"agent_token,omitempty"`
 	JobId *string `json:"job_id,omitempty"`
+	JobTokenRequired bool `json:"job_token_required,omitzero"`
+	LaunchAttempt *int `json:"launch_attempt,omitempty"`
 	Tags []string `json:"tags,omitempty"`
 	Variables *map[string]string `json:"variables,omitempty"`
 	AdditionalProperties map[string]interface{}
@@ -226,6 +228,12 @@ func (o CommonsBuildkiteApplicationDetails) ToMap() (map[string]interface{}, err
 	if !IsNil(o.JobId) {
 		toSerialize["job_id"] = o.JobId
 	}
+	if o.JobTokenRequired {
+		toSerialize["job_token_required"] = true
+	}
+	if !IsNil(o.LaunchAttempt) {
+		toSerialize["launch_attempt"] = o.LaunchAttempt
+	}
 	if !IsNil(o.Tags) {
 		toSerialize["tags"] = o.Tags
 	}
@@ -257,6 +265,8 @@ func (o *CommonsBuildkiteApplicationDetails) UnmarshalJSON(bytes []byte) (err er
 		delete(additionalProperties, "agent_name")
 		delete(additionalProperties, "agent_token")
 		delete(additionalProperties, "job_id")
+		delete(additionalProperties, "job_token_required")
+		delete(additionalProperties, "launch_attempt")
 		delete(additionalProperties, "tags")
 		delete(additionalProperties, "variables")
 		o.AdditionalProperties = additionalProperties
