@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -482,6 +483,54 @@ func TestBuildkiteDispatch(t *testing.T) {
 			}
 			if !strings.Contains(out, tc.logs) {
 				t.Fatalf("the log lacks %q", tc.logs)
+			}
+		})
+	}
+}
+
+func TestBuildkitePoolCapability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test changes executable permissions")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "buildkite-agent")
+	setForTest(t, &buildkiteAgent, binary)
+	if err := os.WriteFile(binary, []byte(fakeBuildkiteAgent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, jwt, want string
+		mode            os.FileMode
+	}{
+		{"ready", "verify", "job-token-v1", 0o755},
+		{"no credential for pre_hook", "", "", 0o755},
+		{"not executable", "verify", "", 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(binary, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/runners_instance/runner/allocation_details" || r.Header.Get("X-POLLING-SECRET") != "poll" {
+					t.Error("unexpected allocation poll")
+				}
+				if got := r.Header.Get("X-WarpBuild-Buildkite"); got != tc.want {
+					t.Errorf("capability %q, want %q", got, tc.want)
+				}
+				cancel()
+			}))
+			defer server.Close()
+			manager, err := NewAgent(&AgentOptions{
+				ID: "runner", PollingSecret: "poll", HostURL: server.URL,
+				ExitFileLocation: filepath.Join(dir, "exit"), RunnerVerificationToken: tc.jwt,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.StartAgent(ctx, &StartAgentOptions{}); err != nil || !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("manager did not poll: %v, %v", err, ctx.Err())
 			}
 		})
 	}
