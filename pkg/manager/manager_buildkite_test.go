@@ -25,6 +25,12 @@ import (
 const fakeBuildkiteAgent = `#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_BUILDKITE_DIR/args"
 env > "$FAKE_BUILDKITE_DIR/env"
+if [ -n "$FAKE_BUILDKITE_BOOTSTRAP_JOB_ID" ] && [ -n "$BUILDKITE_HOOKS_PATH" ]; then
+  BUILDKITE_JOB_ID="$FAKE_BUILDKITE_BOOTSTRAP_JOB_ID" /bin/sh "$BUILDKITE_HOOKS_PATH/pre-bootstrap" || exit 1
+  if [ -n "$FAKE_REPLACE_MARKER" ]; then
+    printf '%s' "other" > "$BUILDKITE_HOOKS_PATH/started"
+  fi
+fi
 echo "${FAKE_BUILDKITE_STDOUT:-out}"
 echo "${FAKE_BUILDKITE_STDERR:-err}" >&2
 if [ "$FAKE_BUILDKITE_EXIT" = wait ]; then
@@ -285,6 +291,89 @@ func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(run.logs, name)); err != nil || string(got) != want {
 			t.Errorf("%s: %q, %v", name, got, err)
 		}
+	}
+}
+
+type buildkiteCleanupCapture struct {
+	PostEndHookOptions
+}
+
+func (*buildkiteCleanupCapture) HookID() string { return CLEANUP_CALLBACK_HOOK }
+
+func (c *buildkiteCleanupCapture) PostEndHook(_ context.Context, post *PostEndHookOptions) error {
+	c.PostEndHookOptions = *post
+	return nil
+}
+
+func TestBuildkiteJobStartRequiresMatchingBootstrapAndCleanExit(t *testing.T) {
+	const id = "01a27ea3-9a70-4d91-a92e-3d242ab61c11"
+	for _, tc := range []struct {
+		name, observed, exit                            string
+		attempt                                         int
+		wantStart, existingHooks, replaceMarker, config bool
+	}{
+		{name: "start accepted", observed: id, exit: "0", wantStart: true},
+		{name: "replacement", observed: id, exit: "0", attempt: 2, wantStart: true},
+		{name: "job cannot overwrite the observation", observed: id, exit: "0", wantStart: true, replaceMarker: true},
+		{name: "existing image configuration", observed: id, exit: "0", config: true},
+		{name: "Buildkite refused start but agent exited zero", exit: "0"},
+		{name: "wrong job", observed: "other", exit: "0"},
+		{name: "agent failed after bootstrap", observed: id, exit: "1"},
+		{name: "acquisition rejected", observed: id, exit: "27"},
+		{name: "existing agent hook still runs", observed: id, exit: "0", existingHooks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newBuildkiteRun(t, tc.exit, http.StatusOK, "")
+			capture := new(buildkiteCleanupCapture)
+			setForTest(t, &hooks, []any{capture})
+			t.Setenv("FAKE_BUILDKITE_BOOTSTRAP_JOB_ID", tc.observed)
+			if tc.replaceMarker {
+				t.Setenv("FAKE_REPLACE_MARKER", "1")
+			}
+			if tc.config {
+				if err := os.WriteFile(filepath.Join(run.dir, "buildkite-agent.cfg"), []byte("hooks-path=/image/hooks\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.existingHooks {
+				t.Setenv("BUILDKITE_HOOKS_PATH", run.dir)
+				if err := os.WriteFile(filepath.Join(run.dir, "pre-bootstrap"), []byte("#!/bin/sh\necho existing >> \"$FAKE_BUILDKITE_DIR/events\"\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"buildkite_job_id":%q,"buildkite_job_acquisition_token":"bkjat_secrettest","buildkite_token_expires_at":%q}`, id, time.Now().Add(time.Minute).Format(time.RFC3339))
+			}))
+			t.Cleanup(server.Close)
+			run.agent.opts.HostURL = server.URL + "/api/v1"
+			job := strings.Replace(buildkiteJob, `"agent_token":"bkct_secret"`, fmt.Sprintf(`"job_token_required":true,"launch_attempt":%d`, tc.attempt), 1)
+			before := time.Now()
+			if err := run.handle(t.Context(), job); err != nil {
+				t.Fatal(err)
+			}
+			if tc.existingHooks && !slices.Contains(run.events(), "existing") {
+				t.Fatal("existing pre-bootstrap hook was displaced")
+			}
+			if (tc.exit == "0") == capture.BuildkiteAgentExitedAt.IsZero() {
+				t.Fatal("unexpected agent exit time")
+			}
+			got := capture.BuildkiteJobStart
+			if tc.wantStart != (got != nil) {
+				t.Fatalf("got start %v, want start %t", got, tc.wantStart)
+			}
+			if got != nil && (got.JobID != id || got.LaunchAttempt != tc.attempt || got.StartedAt.Before(before) ||
+				!got.StartedAt.Before(capture.BuildkiteAgentExitedAt) || got.StartedAt.Location() != time.UTC) {
+				t.Fatal("cleanup has an observation outside this launch")
+			}
+			env, _ := os.ReadFile(filepath.Join(run.dir, "env"))
+			for line := range strings.SplitSeq(string(env), "\n") {
+				if dir, ok := strings.CutPrefix(line, "BUILDKITE_HOOKS_PATH="); ok && !tc.existingHooks {
+					if _, err := os.Stat(dir); !os.IsNotExist(err) {
+						t.Fatal("private hook folder remains after the job")
+					}
+				}
+			}
+		})
 	}
 }
 
