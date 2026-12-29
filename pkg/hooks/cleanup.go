@@ -69,7 +69,8 @@ func callCleanupHook(ctx context.Context, opts *manager.PostEndHookOptions) (*ht
 		Reason                 string    `json:"reason,omitempty"`
 		Detail                 string    `json:"detail,omitempty"`
 		BuildkiteAgentExitedAt time.Time `json:"buildkite_agent_exited_at,omitzero"`
-	}{opts.CleanupReason, opts.CleanupDetail, opts.BuildkiteAgentExitedAt})
+		*manager.BuildkiteJobStart
+	}{opts.CleanupReason, opts.CleanupDetail, opts.BuildkiteAgentExitedAt, opts.BuildkiteJobStart})
 	if err != nil {
 		return nil, err
 	}

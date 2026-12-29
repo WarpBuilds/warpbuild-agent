@@ -25,6 +25,7 @@ func TestCleanupCallbackReason(t *testing.T) {
 		reason      string
 		detail      string
 		exitedAt    time.Time
+		start       *manager.BuildkiteJobStart
 		contentType string
 		body        string
 	}{
@@ -34,6 +35,13 @@ func TestCleanupCallbackReason(t *testing.T) {
 			exitedAt:    time.Date(2026, 12, 16, 9, 15, 2, 123000000, time.UTC),
 			contentType: "application/json",
 			body:        `{"buildkite_agent_exited_at":"2026-12-16T09:15:02.123Z"}`,
+		},
+		{
+			name:        "the same cleanup carries the acquisition and attempt zero",
+			exitedAt:    time.Date(2026, 12, 16, 9, 15, 2, 123000000, time.UTC),
+			start:       &manager.BuildkiteJobStart{JobID: "id", StartedAt: time.Date(2026, 12, 16, 9, 15, 1, 123456789, time.UTC)},
+			contentType: "application/json",
+			body:        `{"buildkite_agent_exited_at":"2026-12-16T09:15:02.123Z","buildkite_job_started_at":"2026-12-16T09:15:01.123456789Z","buildkite_job_id":"id","buildkite_launch_attempt":0}`,
 		},
 		{name: "the job is not available", reason: "job_not_available", contentType: "application/json", body: `{"reason":"job_not_available"}`},
 		{
@@ -64,6 +72,7 @@ func TestCleanupCallbackReason(t *testing.T) {
 				CleanupReason:          tc.reason,
 				CleanupDetail:          tc.detail,
 				BuildkiteAgentExitedAt: tc.exitedAt,
+				BuildkiteJobStart:      tc.start,
 			}))
 			require.Len(t, calls, 1)
 			want := cleanupCall{http.MethodPost, "/api/v1/runners_instance/wr_1/cleanup_hook", "poll", "application/json", "OpenAPI-Generator/1.0.0/go", tc.contentType, tc.body}

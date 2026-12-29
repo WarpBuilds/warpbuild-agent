@@ -190,6 +190,11 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 	for _, name := range names {
 		cmd.Env = append(cmd.Env, name+"="+variables[name])
 	}
+	start := observeBuildkiteStart(cmd, b)
+	if start != nil {
+		defer os.RemoveAll(filepath.Dir(start.Name()))
+		defer start.Close()
+	}
 	cmd.Env = append(cmd.Env, "BUILDKITE_AGENT_TOKEN="+token)
 	if runtime.GOOS != "windows" {
 		// On the first SIGTERM, buildkite-agent waits for the job to end. On SIGQUIT, it cancels the job.
@@ -198,6 +203,7 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 	cmd.WaitDelay = buildkiteStopWait
 
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
+	launched := time.Now()
 	if b.Job.JobTokenRequired {
 		out := &buildkiteLogWriter{out: stdout, token: []byte(token)}
 		errOut := &buildkiteLogWriter{out: stderr, token: out.token}
@@ -217,6 +223,9 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 		// A canceled command can exit with code 0 after SIGQUIT.
 		if err == nil {
 			post.BuildkiteAgentExitedAt = time.Now().UTC()
+			if start != nil {
+				post.BuildkiteJobStart = readBuildkiteStart(start, b.Job.GetJobId(), *b.Job.LaunchAttempt, launched, post.BuildkiteAgentExitedAt)
+			}
 		}
 		log.Logger().Infof("buildkite: buildkite-agent exited with code 0")
 		return nil

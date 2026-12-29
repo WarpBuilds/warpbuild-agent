@@ -16,6 +16,13 @@ type IPreStartHook interface {
 	PreStartHook(ctx context.Context, opts *PreStartHookOptions) error
 }
 
+// BuildkiteJobStart is an observation from one job-token launch, after Buildkite accepted the start.
+type BuildkiteJobStart struct {
+	StartedAt     time.Time `json:"buildkite_job_started_at"`
+	JobID         string    `json:"buildkite_job_id"`
+	LaunchAttempt int       `json:"buildkite_launch_attempt"`
+}
+
 type PostEndHookOptions struct {
 	StartRunnerOptions *StartRunnerOptions `json:"start_runner_options"`
 	ManagerOptions     *ManagerOptions     `json:"manager_options"`
@@ -25,6 +32,7 @@ type PostEndHookOptions struct {
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
 	// BuildkiteAgentExitedAt records a normal agent exit. The job itself can still have failed.
 	BuildkiteAgentExitedAt time.Time `json:"buildkite_agent_exited_at,omitzero"`
+	*BuildkiteJobStart
 }
 
 type IPostEndHook interface {
