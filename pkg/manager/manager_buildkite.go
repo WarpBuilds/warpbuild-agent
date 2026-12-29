@@ -198,7 +198,15 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 	cmd.WaitDelay = buildkiteStopWait
 
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
-	err = cmd.Run()
+	if b.Job.JobTokenRequired {
+		out := &buildkiteLogWriter{out: stdout, token: []byte(token)}
+		errOut := &buildkiteLogWriter{out: stderr, token: out.token}
+		cmd.Stdout, cmd.Stderr = out, errOut
+		err = cmd.Run()
+		err = errors.Join(err, out.Flush(), errOut.Flush())
+	} else {
+		err = cmd.Run()
+	}
 	if cmd.ProcessState == nil {
 		err = fmt.Errorf("could not start buildkite-agent: %w", err)
 		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(err.Error())
@@ -225,6 +233,39 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(tail)
 		return err
 	}
+}
+
+type buildkiteLogWriter struct {
+	out     io.Writer
+	token   []byte
+	pending []byte
+}
+
+func (w *buildkiteLogWriter) Write(p []byte) (int, error) {
+	data := p
+	if len(w.pending) != 0 {
+		data = append(w.pending, p...)
+	}
+	if bytes.Contains(data, w.token) {
+		data = bytes.ReplaceAll(data, w.token, []byte("[REDACTED]"))
+	}
+	// A pipe read can split a token anywhere. Hold only the suffix that could be its start.
+	end := len(data)
+	for i := max(0, end-len(w.token)+1); i < end; i++ {
+		if bytes.HasPrefix(w.token, data[i:]) {
+			end = i
+			break
+		}
+	}
+	_, err := w.out.Write(data[:end])
+	w.pending = append(w.pending[:0], data[end:]...)
+	return len(p), err
+}
+
+func (w *buildkiteLogWriter) Flush() error {
+	_, err := w.out.Write(w.pending)
+	w.pending = nil
+	return err
 }
 
 // cleanupDetailOf gives the last line of text that is not empty, with only printable characters and no Buildkite token.

@@ -25,7 +25,7 @@ import (
 const fakeBuildkiteAgent = `#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_BUILDKITE_DIR/args"
 env > "$FAKE_BUILDKITE_DIR/env"
-echo out
+echo "${FAKE_BUILDKITE_STDOUT:-out}"
 echo "${FAKE_BUILDKITE_STDERR:-err}" >&2
 if [ "$FAKE_BUILDKITE_EXIT" = wait ]; then
   trap 'echo quit >> "$FAKE_BUILDKITE_DIR/events"; exit 0' QUIT
@@ -322,6 +322,7 @@ func TestBuildkiteJobToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			run := newBuildkiteRun(t, cmp.Or(tc.exit, "0"), http.StatusOK, "")
 			setForTest(t, &preHookWait, 2*time.Second)
+			t.Setenv("FAKE_BUILDKITE_STDOUT", "started with "+token)
 			t.Setenv("FAKE_BUILDKITE_STDERR", "failed with "+token)
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -370,6 +371,14 @@ func TestBuildkiteJobToken(t *testing.T) {
 				if !slices.Contains(strings.Split(string(env), "\n"), "BUILDKITE_AGENT_TOKEN="+token) {
 					t.Error("buildkite-agent did not receive its job token")
 				}
+				for name, want := range map[string]string{
+					buildkiteStdoutLogName: "started with [REDACTED]\n",
+					buildkiteStderrLogName: "failed with [REDACTED]\n",
+				} {
+					if data, err := os.ReadFile(filepath.Join(run.logs, name)); err != nil || string(data) != want {
+						t.Errorf("expected a redacted %s", name)
+					}
+				}
 			}
 			args, _ := os.ReadFile(filepath.Join(run.dir, "args"))
 			state, _ := os.ReadFile(run.agent.exitFileLocation)
@@ -380,6 +389,24 @@ func TestBuildkiteJobToken(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildkiteLogSplitToken(t *testing.T) {
+	const token = "bkjat_test.abc-def"
+	const input = "bkjat_another " + token + token + " trailing bkj"
+	const want = "bkjat_another [REDACTED][REDACTED] trailing bkj"
+	for size := 1; size <= len(input); size++ {
+		var log strings.Builder
+		w := &buildkiteLogWriter{out: &log, token: []byte(token)}
+		for chunk := range slices.Chunk([]byte(input), size) {
+			if n, err := w.Write(chunk); err != nil || n != len(chunk) {
+				t.Fatalf("write with chunk size %d returned %d, %v", size, n, err)
+			}
+		}
+		if err := w.Flush(); err != nil || log.String() != want {
+			t.Errorf("incorrect redaction with chunk size %d", size)
+		}
 	}
 }
 
