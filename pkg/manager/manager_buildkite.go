@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
+	"github.com/warpbuilds/warpbuild-agent/pkg/redact"
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
 )
 
@@ -400,7 +401,10 @@ func postRunnerInstance(ctx context.Context, agent *AgentOptions, route string, 
 	endpoint := fmt.Sprintf("%s/runners_instance/%s/%s", agent.HostURL, url.PathEscape(agent.ID), route)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, errors.New("invalid runner endpoint")
+		if grant != nil {
+			return nil, errors.New("invalid runner endpoint")
+		}
+		return nil, redact.URLError(err)
 	}
 	maps.Copy(req.Header, header)
 	req.Header.Set("Content-Type", "application/json")
@@ -412,10 +416,18 @@ func postRunnerInstance(ctx context.Context, agent *AgentOptions, route string, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("runner request failed")
+		if grant != nil {
+			return nil, errors.New("runner request failed")
+		}
+		return nil, redact.URLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
+		if grant == nil {
+			if detail := runnerHookDetail(agent, resp.Body); detail != "" {
+				return resp, fmt.Errorf("HTTP %d: %s", resp.StatusCode, detail)
+			}
+		}
 		return resp, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if grant != nil {
@@ -430,4 +442,20 @@ func postRunnerInstance(ctx context.Context, agent *AgentOptions, route string, 
 		}
 	}
 	return resp, nil
+}
+
+// A partial response can cut a credential in half before we redact it.
+func runnerHookDetail(agent *AgentOptions, body io.Reader) string {
+	const limit = 1024
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(data) > limit {
+		return ""
+	}
+	detail := string(data)
+	for _, secret := range []string{agent.RunnerVerificationToken, agent.PollingSecret} {
+		if secret != "" {
+			detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
+		}
+	}
+	return cleanupDetailOf(strings.ReplaceAll(detail, "\n", " "))
 }
