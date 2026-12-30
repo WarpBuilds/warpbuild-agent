@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -375,6 +376,64 @@ func TestBuildkiteJobStartRequiresMatchingBootstrapAndCleanExit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunnerHookErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "runner is unavailable\n bkct_secret bkjat_private verify-secret poll-secret", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	agent := &AgentOptions{HostURL: server.URL, ID: "vm", PollingSecret: "poll-secret", RunnerVerificationToken: "verify-secret"}
+	for _, route := range []string{"pre_hook", "cleanup_hook"} {
+		_, err := PostRunnerInstance(t.Context(), agent, route, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "503") || !strings.Contains(err.Error(), "runner is unavailable") {
+			t.Errorf("%s lost the backend diagnostic", route)
+			continue
+		}
+		for _, secret := range []string{"bkct_secret", "bkjat_private", agent.PollingSecret, agent.RunnerVerificationToken} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s exposed a credential", route)
+			}
+		}
+	}
+	resp, err := postRunnerInstance(t.Context(), agent, "pre_hook", nil, nil, &buildkiteGrant{})
+	if resp == nil || resp.StatusCode != 503 || err == nil || err.Error() != "HTTP 503" {
+		t.Error("a token request must preserve the retry status and hide the response")
+	}
+}
+
+func TestRunnerHookDetail(t *testing.T) {
+	agent := &AgentOptions{PollingSecret: "poll-secret"}
+	if got := runnerHookDetail(agent, strings.NewReader("image unavailable")); got != "image unavailable" {
+		t.Errorf("unexpected hook detail %q", got)
+	}
+	if got := runnerHookDetail(agent, strings.NewReader(strings.Repeat("x", 1020)+agent.PollingSecret)); got != "" {
+		t.Error("a truncated credential must not reach the log")
+	}
+}
+
+func TestRunnerHookRequestErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	agent := &AgentOptions{HostURL: "https://example.invalid/?token=private", ID: "vm"}
+	_, err := PostRunnerInstance(ctx, agent, "cleanup_hook", nil, nil)
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "private") {
+		t.Error("cleanup should keep the transport error without the query")
+	}
+	_, err = postRunnerInstance(ctx, agent, "pre_hook", nil, nil, &buildkiteGrant{})
+	if err == nil || err.Error() != "runner request failed" {
+		t.Error("a token request must hide transport details")
+	}
+
+	agent.HostURL = "https://[invalid?token=private"
+	_, err = PostRunnerInstance(t.Context(), agent, "pre_hook", nil, nil)
+	if _, ok := errors.AsType[*url.Error](err); !ok || strings.Contains(err.Error(), "private") {
+		t.Error("the normal pre-hook should keep the parse error without the query")
+	}
+	_, err = postRunnerInstance(t.Context(), agent, "pre_hook", nil, nil, &buildkiteGrant{})
+	if err == nil || err.Error() != "invalid runner endpoint" {
+		t.Error("a token request must hide endpoint details")
 	}
 }
 
