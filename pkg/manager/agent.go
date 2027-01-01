@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
@@ -141,6 +142,14 @@ func (a *agentImpl) StartAgent(ctx context.Context, opts *StartAgentOptions) err
 			log.Logger().Infof("host url: %s", a.hostURL)
 			log.Logger().Infof("checking for runner instance allocation details for %s", a.id)
 
+			// Only this manager can request a job token. Telemetry polls with its own client.
+			const capability = "X-WarpBuild-Buildkite"
+			headers := a.client.GetConfig().DefaultHeader
+			if _, err := exec.LookPath(buildkiteAgent); err == nil && a.opts.RunnerVerificationToken != "" {
+				headers[capability] = "job-token-v1"
+			} else {
+				delete(headers, capability)
+			}
 			request := a.client.V1RunnerInstanceAPI.
 				GetRunnerInstanceAllocationDetails(ctx, a.id).
 				XPOLLINGSECRET(a.pollingSecret)

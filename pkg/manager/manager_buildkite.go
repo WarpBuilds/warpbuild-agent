@@ -31,7 +31,7 @@ type BuildkiteOptions struct {
 	PluginsPath string `json:"plugins_path"`
 	StdoutFile  string `json:"stdout_file"`
 	StderrFile  string `json:"stderr_file"`
-	// Job holds the agent token, so it stays out of JSON.
+	// Keep allocation details and job variables out of JSON.
 	Job *warpbuild.CommonsBuildkiteApplicationDetails `json:"-"`
 }
 
@@ -40,10 +40,6 @@ const (
 	buildkiteStderrLogName = "runner.buildkite.stderr.log"
 	// buildkite-agent exits with this code when the job is finished, cancelled or taken by another agent.
 	buildkiteJobNotAvailable = 27
-	// Buildkite sends no event for a job that is cancelled before a VM takes it. With this reason, the backend can close
-	// the job's row.
-	cleanupReasonJobNotAvailable = "job_not_available"
-	// With this reason, the backend can ask Buildkite whether the agent token is still valid.
 	cleanupReasonAgentFailed = "agent_failed"
 	maxCleanupDetail         = 300
 	// A job's steps can also write to the stderr file of buildkite-agent, so the read of it needs a limit.
@@ -74,7 +70,7 @@ var (
 func (a *agentImpl) handleBuildkiteAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
 	job := allocationDetails.BuildkiteApplicationDetails
 	// Without a job id, buildkite-agent would take any job of its queue.
-	if job.GetJobId() == "" || (!job.JobTokenRequired && job.GetAgentToken() == "") {
+	if job.GetJobId() == "" {
 		log.Logger().Warnf("assigned allocation missing Buildkite application details; retrying in %s", Interval)
 		return nil
 	}
@@ -150,6 +146,12 @@ func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOpt
 func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) error {
 	opts := post.StartRunnerOptions
 	b := m.opts.Buildkite
+	job, agent := b.Job, opts.AgentOptions
+	if job.GetJobId() == "" || !job.JobTokenRequired || job.HasAgentToken() ||
+		job.LaunchAttempt == nil || *job.LaunchAttempt < 0 ||
+		agent.ID == "" || job.GetAgentName() != agent.ID || agent.RunnerVerificationToken == "" {
+		return errors.New("invalid Buildkite job token assignment")
+	}
 	if _, err := os.Stat(b.Binary); err != nil {
 		err = fmt.Errorf("buildkite-agent is not installed: %w", err)
 		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(err.Error())
@@ -178,14 +180,13 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 	}
 
 	// A job that is not started stays in Buildkite's queue, and the backend starts a new VM for it.
-	token, err := reportJobStart(ctx, opts.AgentOptions, b.Job)
+	token, err := requestBuildkiteJobToken(ctx, agent, job)
 	if err != nil {
 		return fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
 	}
 
 	cmd := buildkiteCommand(ctx, b)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	variables := b.Job.GetVariables()
+	variables := job.GetVariables()
 	names := slices.Sorted(maps.Keys(variables))
 	cmd.Env = os.Environ()
 	for _, name := range names {
@@ -205,15 +206,10 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
 	launched := time.Now()
-	if b.Job.JobTokenRequired {
-		out := &buildkiteLogWriter{out: stdout, token: []byte(token)}
-		errOut := &buildkiteLogWriter{out: stderr, token: out.token}
-		cmd.Stdout, cmd.Stderr = out, errOut
-		err = cmd.Run()
-		err = errors.Join(err, out.Flush(), errOut.Flush())
-	} else {
-		err = cmd.Run()
-	}
+	out := &buildkiteLogWriter{out: stdout, token: []byte(token)}
+	errOut := &buildkiteLogWriter{out: stderr, token: out.token}
+	cmd.Stdout, cmd.Stderr = out, errOut
+	err = errors.Join(cmd.Run(), out.Flush(), errOut.Flush())
 	if cmd.ProcessState == nil {
 		err = fmt.Errorf("could not start buildkite-agent: %w", err)
 		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(err.Error())
@@ -225,17 +221,14 @@ func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) er
 		if err == nil {
 			post.BuildkiteAgentExitedAt = time.Now().UTC()
 			if start != nil {
-				post.BuildkiteJobStart = readBuildkiteStart(start, b.Job.GetJobId(), *b.Job.LaunchAttempt, launched, post.BuildkiteAgentExitedAt)
+				post.BuildkiteJobStart = readBuildkiteStart(start, job.GetJobId(), *job.LaunchAttempt, launched, post.BuildkiteAgentExitedAt)
 			}
 		}
 		log.Logger().Infof("buildkite: buildkite-agent exited with code 0")
 		return nil
 	case buildkiteJobNotAvailable:
-		log.Logger().Infof("buildkite: buildkite-agent exited with code %d: job %s is no longer available", code, b.Job.GetJobId())
+		log.Logger().Infof("buildkite: buildkite-agent exited with code %d: job %s is no longer available", code, job.GetJobId())
 		// A rejected reservation can still leave a runnable job. Let the stack check its state.
-		if !b.Job.JobTokenRequired {
-			post.CleanupReason = cleanupReasonJobNotAvailable
-		}
 		return nil
 	default:
 		log.Logger().Errorf("buildkite: buildkite-agent exited with code %d: %v", code, err)
@@ -335,33 +328,21 @@ type buildkiteGrant struct {
 }
 
 // Only the runner manager requests a job token. Telemetry also reads allocation details.
-func reportJobStart(ctx context.Context, agent *AgentOptions, job *warpbuild.CommonsBuildkiteApplicationDetails) (string, error) {
-	body := []byte("{}")
-	var grant *buildkiteGrant
-	if job.JobTokenRequired {
-		if job.GetAgentToken() != "" || job.LaunchAttempt == nil || *job.LaunchAttempt < 0 || job.GetAgentName() != agent.ID || agent.RunnerVerificationToken == "" {
-			return "", errors.New("invalid Buildkite job token request")
-		}
-		var err error
-		body, err = json.Marshal(struct {
-			Attempt int    `json:"buildkite_launch_attempt"`
-			JobID   string `json:"buildkite_job_id"`
-		}{*job.LaunchAttempt, job.GetJobId()})
-		if err != nil {
-			return "", err
-		}
-		grant = &buildkiteGrant{}
+func requestBuildkiteJobToken(ctx context.Context, agent *AgentOptions, job *warpbuild.CommonsBuildkiteApplicationDetails) (string, error) {
+	body, err := json.Marshal(struct {
+		Attempt int    `json:"buildkite_launch_attempt"`
+		JobID   string `json:"buildkite_job_id"`
+	}{*job.LaunchAttempt, job.GetJobId()})
+	if err != nil {
+		return "", err
 	}
-
 	ctx, cancel := context.WithTimeout(ctx, preHookWait)
 	defer cancel()
 	header := http.Header{"Authorization": {"Bearer " + agent.RunnerVerificationToken}}
 	for {
-		resp, err := postRunnerInstance(ctx, agent, "pre_hook", header, body, grant)
+		var grant buildkiteGrant
+		resp, err := postRunnerInstance(ctx, agent, "pre_hook", header, body, &grant)
 		if err == nil {
-			if grant == nil {
-				return job.GetAgentToken(), nil
-			}
 			if grant.JobID != job.GetJobId() || !grant.ExpiresAt.After(time.Now()) ||
 				!strings.HasPrefix(grant.Token, "bkjat_") || len(grant.Token) <= len("bkjat_") || strings.ContainsAny(grant.Token, "\x00\r\n\t ") {
 				return "", errors.New("invalid or expired Buildkite job token")
@@ -369,7 +350,7 @@ func reportJobStart(ctx context.Context, agent *AgentOptions, job *warpbuild.Com
 			return grant.Token, nil
 		}
 		delay := preHookRetry
-		if grant != nil && resp != nil {
+		if resp != nil {
 			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode/100 != 5 {
 				return "", err
 			}

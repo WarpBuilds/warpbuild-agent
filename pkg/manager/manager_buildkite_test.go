@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -45,7 +44,8 @@ echo start >> "$FAKE_BUILDKITE_DIR/events"
 exit "$FAKE_BUILDKITE_EXIT"
 `
 
-const buildkiteJob = `{"agent_token":"bkct_secret","job_id":"01a27ea3-9a70-4d91-a92e-3d242ab61c11","agent_name":"wr_1",` +
+const buildkiteJobID = "01a27ea3-9a70-4d91-a92e-3d242ab61c11"
+const buildkiteJob = `{"job_token_required":true,"launch_attempt":0,"job_id":"` + buildkiteJobID + `","agent_name":"wr_1",` +
 	`"tags":["queue=warp-ubuntu-2604-x64-4x","os=linux"],"variables":{"WARPBUILD_RUNNER_SET_ID":"rs_1"}}`
 
 type buildkiteRun struct {
@@ -82,12 +82,19 @@ func newBuildkiteRun(t *testing.T, exit string, preHookStatus int, allocation st
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/runners_instance/{id}/pre_hook", func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if r.PathValue("id") != "wr_1" || r.Header.Get("Authorization") != "Bearer verify-token" || string(body) != "{}" {
-			t.Errorf("pre_hook for %s with %q and %q", r.PathValue("id"), r.Header.Get("Authorization"), body)
+		var request struct {
+			JobID   string `json:"buildkite_job_id"`
+			Attempt *int   `json:"buildkite_launch_attempt"`
+		}
+		if r.PathValue("id") != "wr_1" || r.Header.Get("Authorization") != "Bearer verify-token" ||
+			json.NewDecoder(r.Body).Decode(&request) != nil || request.JobID != buildkiteJobID || request.Attempt == nil {
+			t.Error("pre_hook did not identify the assigned VM, job and launch")
 		}
 		note(t, dir, "pre_hook")
 		w.WriteHeader(preHookStatus)
+		if preHookStatus == http.StatusOK {
+			fmt.Fprintf(w, `{"buildkite_job_id":%q,"buildkite_job_acquisition_token":"bkjat_secrettest","buildkite_token_expires_at":%q}`, buildkiteJobID, time.Now().Add(time.Minute).Format(time.RFC3339))
+		}
 	})
 	mux.HandleFunc("GET /api/v1/runners_instance/{id}/allocation_details", func(w http.ResponseWriter, r *http.Request) {
 		note(t, dir, "poll")
@@ -172,11 +179,7 @@ func (r *buildkiteRun) handle(ctx context.Context, job string) error {
 	return r.agent.handleBuildkiteAllocation(ctx, r.opts, &allocation)
 }
 
-// Every end of a job reaches the cleanup callback and the exit file, so that the VM is deleted and a restarted agent
-// does not take the job again. The cleanup callback gets a reason when the job is no longer available and when
-// buildkite-agent fails, then with the last line of its stderr: at most 300 printable characters, with no Buildkite
-// token in them. A block without a job id or an agent token starts nothing: without a job id, buildkite-agent would take
-// any job of its queue.
+// Cleanup and the exit file prevent a restarted manager from claiming the same job twice.
 func TestBuildkiteJobEnds(t *testing.T) {
 	ran := []string{"pre_hook", "start", "post_end"}
 	exited := append(slices.Clone(ran), "agent_exited_at")
@@ -193,18 +196,18 @@ func TestBuildkiteJobEnds(t *testing.T) {
 		events        []string
 	}{
 		{name: "buildkite-agent exits normally", exit: "0", events: exited},
-		{name: "the job is no longer available", exit: "27", events: []string{"pre_hook", "start", "post_end", "cleanup_reason=job_not_available"}},
+		{name: "the job is no longer available", exit: "27", events: ran},
 		{name: "buildkite-agent fails", exit: "1", stderr: "first\n" + strings.Repeat(" ", buildkiteStderrTail) + "\nthe last line \r\n\x1b[0m\n\n", events: failed("the_last_line")},
 		{name: "a token with a colour code and a control character in it", exit: "1", stderr: "token bkct_01\x1b[31m23\a45 is revoked", events: failed("token_[REDACTED]_is_revoked")},
 		{name: "a token that the start of the tail cuts", exit: "1", stderr: "bkct_0123" + strings.Repeat("a", buildkiteStderrTail), events: append(slices.Clone(ran), "cleanup_reason=agent_failed")},
 		{name: "a last line longer than 300 characters", exit: "1", stderr: strings.Repeat("é", 301), events: failed(strings.Repeat("é", 300))},
 		{name: "a signal stops buildkite-agent, which printed nothing", exit: "killed", stderr: "\n", events: append(slices.Clone(ran), "cleanup_reason=agent_failed")},
 		{name: "the context is cancelled during the job", exit: "wait", stop: true, events: []string{"pre_hook", "start", "quit", "post_end"}},
-		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: exited},
+		{name: "the backend answers the pre_hook with 204", exit: "0", preHookStatus: http.StatusNoContent, events: []string{"pre_hook", "post_end"}},
 		{name: "the backend refuses the pre_hook", exit: "0", preHookStatus: http.StatusInternalServerError, events: []string{"pre_hook", "post_end"}},
 		{name: "buildkite-agent is not installed", events: []string{"post_end", "cleanup_reason=agent_failed", "cleanup_detail=buildkite-agent_is_not_installed:_stat_$DIR/buildkite-agent:_no_such_file_or_directory"}},
-		{name: "the block has no job id", exit: "0", job: `{"agent_token":"bkct_secret","agent_name":"wr_1"}`},
-		{name: "the block has no agent token", exit: "0", job: `{"job_id":"01a27ea3-9a70-4d91-a92e-3d242ab61c11","agent_name":"wr_1"}`},
+		{name: "the block has no job id", exit: "0", job: `{"job_token_required":true,"launch_attempt":0,"agent_name":"wr_1"}`},
+		{name: "missing assignment", exit: "0", job: "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := newBuildkiteRun(t, tc.exit, cmp.Or(tc.preHookStatus, http.StatusOK), "")
@@ -241,8 +244,7 @@ func TestBuildkiteJobEnds(t *testing.T) {
 	}
 }
 
-// The agent token reaches buildkite-agent only through its environment: never its command line, never the agent's
-// own environment. A Linux job also gets the image's variables, as the GitHub runner does from its start script.
+// Only the child environment receives the job token. Linux jobs also inherit the image's variables.
 func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 	run := newBuildkiteRun(t, "0", http.StatusOK, "")
 	image := filepath.Join(run.dir, "environment")
@@ -260,7 +262,7 @@ func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 	pluginsPath := filepath.Join(run.home, ".warpbuild", "buildkite", "plugins")
 	wantArgs := []string{
 		"start",
-		"--acquire-job", "01a27ea3-9a70-4d91-a92e-3d242ab61c11",
+		"--acquire-job", buildkiteJobID,
 		"--name", "wr_1",
 		"--tags", "queue=warp-ubuntu-2604-x64-4x,os=linux",
 		"--build-path", buildPath,
@@ -272,7 +274,7 @@ func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 		t.Errorf("arguments %q, want %q", got, wantArgs)
 	}
 	env, _ := os.ReadFile(filepath.Join(run.dir, "env"))
-	wantEnv := []string{"BUILDKITE_AGENT_TOKEN=bkct_secret", "WARPBUILD_RUNNER_SET_ID=rs_1", "WARPBUILD_TEST_AGENT=kept"}
+	wantEnv := []string{"BUILDKITE_AGENT_TOKEN=bkjat_secrettest", "WARPBUILD_RUNNER_SET_ID=rs_1", "WARPBUILD_TEST_AGENT=kept"}
 	if runtime.GOOS == "linux" {
 		wantEnv = append(wantEnv, "WARPBUILD_TEST_IMAGE="+filepath.Join(run.home, "tools"))
 	}
@@ -281,8 +283,8 @@ func TestBuildkiteAgentGetsTheJob(t *testing.T) {
 			t.Errorf("the environment of buildkite-agent lacks %s", want)
 		}
 	}
-	if slices.ContainsFunc(os.Environ(), func(v string) bool { return strings.Contains(v, "bkct_secret") }) {
-		t.Error("the agent's own environment holds the agent token")
+	if slices.ContainsFunc(os.Environ(), func(v string) bool { return strings.Contains(v, "bkjat_secrettest") }) {
+		t.Error("the manager environment holds the job token")
 	}
 	for _, dir := range []string{buildPath, pluginsPath} {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
@@ -308,7 +310,7 @@ func (c *buildkiteCleanupCapture) PostEndHook(_ context.Context, post *PostEndHo
 }
 
 func TestBuildkiteJobStartRequiresMatchingBootstrapAndCleanExit(t *testing.T) {
-	const id = "01a27ea3-9a70-4d91-a92e-3d242ab61c11"
+	const id = buildkiteJobID
 	for _, tc := range []struct {
 		name, observed, exit                            string
 		attempt                                         int
@@ -343,12 +345,7 @@ func TestBuildkiteJobStartRequiresMatchingBootstrapAndCleanExit(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{"buildkite_job_id":%q,"buildkite_job_acquisition_token":"bkjat_secrettest","buildkite_token_expires_at":%q}`, id, time.Now().Add(time.Minute).Format(time.RFC3339))
-			}))
-			t.Cleanup(server.Close)
-			run.agent.opts.HostURL = server.URL + "/api/v1"
-			job := strings.Replace(buildkiteJob, `"agent_token":"bkct_secret"`, fmt.Sprintf(`"job_token_required":true,"launch_attempt":%d`, tc.attempt), 1)
+			job := strings.Replace(buildkiteJob, `"launch_attempt":0`, fmt.Sprintf(`"launch_attempt":%d`, tc.attempt), 1)
 			before := time.Now()
 			if err := run.handle(t.Context(), job); err != nil {
 				t.Fatal(err)
@@ -438,9 +435,8 @@ func TestRunnerHookRequestErrors(t *testing.T) {
 }
 
 func TestBuildkiteJobToken(t *testing.T) {
-	const jobID = "01a27ea3-9a70-4d91-a92e-3d242ab61c11"
+	const jobID = buildkiteJobID
 	const token = "bkjat_test.abc-def"
-	allocation := strings.Replace(buildkiteJob, `"agent_token":"bkct_secret"`, `"job_token_required":true,"launch_attempt":0`, 1)
 	response := func(id, value string, expiry time.Time) string {
 		return fmt.Sprintf(`{"buildkite_job_id":%q,"buildkite_job_acquisition_token":%q,"buildkite_token_expires_at":%q}`, id, value, expiry.Format(time.RFC3339))
 	}
@@ -458,8 +454,13 @@ func TestBuildkiteJobToken(t *testing.T) {
 		{name: "retry the same assignment after throttling and a transient failure", statuses: []int{429, 503, 200}, body: valid, wantStart: true},
 		{name: "rejected acquisition does not cancel the job", statuses: []int{200}, body: valid, exit: "27", wantStart: true},
 		{name: "a later launch uses its attempt and redacts the token on failure", statuses: []int{200}, body: valid, attempt: 2, exit: "1", wantStart: true},
-		{name: "refuse a mixed credential", job: strings.Replace(allocation, `"launch_attempt":0`, `"launch_attempt":0,"agent_token":"bkct_secret"`, 1)},
-		{name: "an omitted attempt is not attempt zero", job: strings.Replace(allocation, `,"launch_attempt":0`, "", 1)},
+		{name: "refuse a legacy allocation", job: strings.Replace(buildkiteJob, `"job_token_required":true,"launch_attempt":0`, `"agent_token":"bkct_secret"`, 1)},
+		{name: "require the job token mode", job: strings.Replace(buildkiteJob, `"job_token_required":true`, `"job_token_required":false`, 1)},
+		{name: "refuse a mixed credential", job: strings.Replace(buildkiteJob, `"launch_attempt":0`, `"launch_attempt":0,"agent_token":"bkct_secret"`, 1)},
+		{name: "refuse even an empty agent token field", job: strings.Replace(buildkiteJob, `"launch_attempt":0`, `"launch_attempt":0,"agent_token":""`, 1)},
+		{name: "refuse a negative attempt", attempt: -1},
+		{name: "refuse another VM", job: strings.Replace(buildkiteJob, "wr_1", "wr_other", 1)},
+		{name: "an omitted attempt is not attempt zero", job: strings.Replace(buildkiteJob, `,"launch_attempt":0`, "", 1)},
 		{name: "do not retry a refused claim", statuses: []int{409}},
 		{name: "an old pre_hook cannot supply a credential", statuses: []int{204}},
 		{name: "refuse a token for a different job", statuses: []int{200}, body: response("other-job", token, expires)},
@@ -478,7 +479,7 @@ func TestBuildkiteJobToken(t *testing.T) {
 				i := int(calls.Add(1)) - 1
 				if i >= len(tc.statuses) {
 					t.Error("unexpected pre_hook request")
-					w.WriteHeader(409)
+					w.WriteHeader(http.StatusNoContent)
 					return
 				}
 				var request struct {
@@ -499,7 +500,7 @@ func TestBuildkiteJobToken(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			run.agent.opts.HostURL = server.URL + "/api/v1"
-			job := strings.Replace(cmp.Or(tc.job, allocation), `"launch_attempt":0`, fmt.Sprintf(`"launch_attempt":%d`, tc.attempt), 1)
+			job := strings.Replace(cmp.Or(tc.job, buildkiteJob), `"launch_attempt":0`, fmt.Sprintf(`"launch_attempt":%d`, tc.attempt), 1)
 			logs := logged(t, func() {
 				if err := run.handle(t.Context(), job); err != nil {
 					t.Fatal(err)
@@ -559,7 +560,7 @@ func TestBuildkiteLogSplitToken(t *testing.T) {
 	}
 }
 
-// The agent token, the job's variable values and the verification token never reach the agent's log.
+// Keep the job token, variable values and verification token out of manager logs.
 func TestBuildkiteLogHasNoValues(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -575,7 +576,7 @@ func TestBuildkiteLogHasNoValues(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
-			for _, value := range []string{"bkct_secret", "rs_1", "verify-token"} {
+			for _, value := range []string{"bkjat_secrettest", "rs_1", "verify-token"} {
 				if strings.Contains(out, value) {
 					t.Errorf("the log holds %q", value)
 				}
@@ -631,6 +632,54 @@ func TestBuildkiteDispatch(t *testing.T) {
 			}
 			if !strings.Contains(out, tc.logs) {
 				t.Fatalf("the log lacks %q", tc.logs)
+			}
+		})
+	}
+}
+
+func TestBuildkitePoolCapability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test changes executable permissions")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "buildkite-agent")
+	setForTest(t, &buildkiteAgent, binary)
+	if err := os.WriteFile(binary, []byte(fakeBuildkiteAgent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, jwt, want string
+		mode            os.FileMode
+	}{
+		{"ready", "verify", "job-token-v1", 0o755},
+		{"no credential for pre_hook", "", "", 0o755},
+		{"not executable", "verify", "", 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(binary, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/runners_instance/runner/allocation_details" || r.Header.Get("X-POLLING-SECRET") != "poll" {
+					t.Error("unexpected allocation poll")
+				}
+				if got := r.Header.Get("X-WarpBuild-Buildkite"); got != tc.want {
+					t.Errorf("capability %q, want %q", got, tc.want)
+				}
+				cancel()
+			}))
+			defer server.Close()
+			manager, err := NewAgent(&AgentOptions{
+				ID: "runner", PollingSecret: "poll", HostURL: server.URL,
+				ExitFileLocation: filepath.Join(dir, "exit"), RunnerVerificationToken: tc.jwt,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.StartAgent(ctx, &StartAgentOptions{}); err != nil || !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("manager did not poll: %v, %v", err, ctx.Err())
 			}
 		})
 	}

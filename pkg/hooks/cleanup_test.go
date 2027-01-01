@@ -43,7 +43,6 @@ func TestCleanupCallbackReason(t *testing.T) {
 			contentType: "application/json",
 			body:        `{"buildkite_agent_exited_at":"2026-12-16T09:15:02.123Z","buildkite_job_started_at":"2026-12-16T09:15:01.123456789Z","buildkite_job_id":"id","buildkite_launch_attempt":0}`,
 		},
-		{name: "the job is not available", reason: "job_not_available", contentType: "application/json", body: `{"reason":"job_not_available"}`},
 		{
 			name:        "buildkite-agent fails",
 			reason:      "agent_failed",
