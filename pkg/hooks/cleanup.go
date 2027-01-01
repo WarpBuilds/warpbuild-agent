@@ -54,11 +54,10 @@ func (*CleanupCallbackHook) PostEndHook(ctx context.Context, opts *manager.PostE
 	}
 }
 
-// callCleanupHook sends a reason through manager.PostRunnerInstance because the generated call has no body. Without a
-// reason, the call stays the generated one, which every backend version accepts.
+// The generated cleanup call cannot send a body.
 func callCleanupHook(ctx context.Context, opts *manager.PostEndHookOptions) (*http.Response, error) {
 	agent := opts.StartRunnerOptions.AgentOptions
-	if opts.CleanupReason == "" {
+	if opts.CleanupReason == "" && opts.BuildkiteAgentExitedAt.IsZero() {
 		_, res, err := NewWarpBuildClient(agent).V1RunnerInstanceAPI.
 			RunnerInstanceCleanupHook(ctx, agent.ID).
 			XPOLLINGSECRET(agent.PollingSecret).
@@ -67,9 +66,11 @@ func callCleanupHook(ctx context.Context, opts *manager.PostEndHookOptions) (*ht
 	}
 
 	body, err := json.Marshal(struct {
-		Reason string `json:"reason"`
-		Detail string `json:"detail,omitempty"`
-	}{opts.CleanupReason, opts.CleanupDetail})
+		Reason                 string    `json:"reason,omitempty"`
+		Detail                 string    `json:"detail,omitempty"`
+		BuildkiteAgentExitedAt time.Time `json:"buildkite_agent_exited_at,omitzero"`
+		*manager.BuildkiteJobStart
+	}{opts.CleanupReason, opts.CleanupDetail, opts.BuildkiteAgentExitedAt, opts.BuildkiteJobStart})
 	if err != nil {
 		return nil, err
 	}

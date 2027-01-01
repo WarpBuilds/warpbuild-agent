@@ -3,6 +3,8 @@ package manager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/warpbuilds/warpbuild-agent/pkg/log"
+	"github.com/warpbuilds/warpbuild-agent/pkg/redact"
 	"github.com/warpbuilds/warpbuild-agent/pkg/warpbuild"
 )
 
@@ -71,7 +74,7 @@ var (
 func (a *agentImpl) handleBuildkiteAllocation(ctx context.Context, opts *StartAgentOptions, allocationDetails *warpbuild.CommonsRunnerInstanceAllocationDetails) error {
 	job := allocationDetails.BuildkiteApplicationDetails
 	// Without a job id, buildkite-agent would take any job of its queue.
-	if job.GetJobId() == "" || job.GetAgentToken() == "" {
+	if job.GetJobId() == "" || (!job.JobTokenRequired && job.GetAgentToken() == "") {
 		log.Logger().Warnf("assigned allocation missing Buildkite application details; retrying in %s", Interval)
 		return nil
 	}
@@ -130,13 +133,13 @@ func newBuildkiteManager(opts *ManagerOptions) IManager {
 // StartRunner runs buildkite-agent for one job. Every end of the job is a completed run: an agent that started again
 // would get the same job.
 func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOptions) (*StartRunnerOutput, error) {
-	reason, detail, err := m.run(ctx, opts)
-	if err != nil {
+	post := &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts}
+	if err := m.run(ctx, post); err != nil {
 		log.Logger().Errorf("buildkite: %v", err)
 	}
 
 	for _, hook := range GetHooks[IPostEndHook]() {
-		if err := hook.PostEndHook(ctx, &PostEndHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts, CleanupReason: reason, CleanupDetail: detail}); err != nil {
+		if err := hook.PostEndHook(ctx, post); err != nil {
 			log.Logger().Errorf("error running post-end hook %s: %v", hook.HookID(), err)
 		}
 	}
@@ -144,37 +147,40 @@ func (m *buildkiteManager) StartRunner(ctx context.Context, opts *StartRunnerOpt
 	return &StartRunnerOutput{RunCompletedSuccessfully: true}, nil
 }
 
-func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (cleanupReason, cleanupDetail string, err error) {
+func (m *buildkiteManager) run(ctx context.Context, post *PostEndHookOptions) error {
+	opts := post.StartRunnerOptions
 	b := m.opts.Buildkite
 	if _, err := os.Stat(b.Binary); err != nil {
 		err = fmt.Errorf("buildkite-agent is not installed: %w", err)
-		return cleanupReasonAgentFailed, cleanupDetailOf(err.Error()), err
+		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(err.Error())
+		return err
 	}
 	for _, dir := range []string{b.BuildPath, b.PluginsPath, filepath.Dir(b.StdoutFile)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", "", err
+			return err
 		}
 	}
 	stdout, err := openFile(b.StdoutFile)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	defer stdout.Close()
 	stderr, err := openFile(b.StderrFile)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	defer stderr.Close()
 
 	for _, hook := range GetHooks[IPreStartHook]() {
 		if err := hook.PreStartHook(ctx, &PreStartHookOptions{StartRunnerOptions: opts, ManagerOptions: m.opts}); err != nil {
-			return "", "", fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
+			return fmt.Errorf("pre-start hook %s: %w", hook.HookID(), err)
 		}
 	}
 
 	// A job that is not started stays in Buildkite's queue, and the backend starts a new VM for it.
-	if err := reportJobStart(ctx, opts.AgentOptions); err != nil {
-		return "", "", fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
+	token, err := reportJobStart(ctx, opts.AgentOptions, b.Job)
+	if err != nil {
+		return fmt.Errorf("the job is not started, the pre_hook failed: %w", err)
 	}
 
 	cmd := buildkiteCommand(ctx, b)
@@ -185,7 +191,12 @@ func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (c
 	for _, name := range names {
 		cmd.Env = append(cmd.Env, name+"="+variables[name])
 	}
-	cmd.Env = append(cmd.Env, "BUILDKITE_AGENT_TOKEN="+b.Job.GetAgentToken())
+	start := observeBuildkiteStart(cmd, b)
+	if start != nil {
+		defer os.RemoveAll(filepath.Dir(start.Name()))
+		defer start.Close()
+	}
+	cmd.Env = append(cmd.Env, "BUILDKITE_AGENT_TOKEN="+token)
 	if runtime.GOOS != "windows" {
 		// On the first SIGTERM, buildkite-agent waits for the job to end. On SIGQUIT, it cancels the job.
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGQUIT) }
@@ -193,23 +204,78 @@ func (m *buildkiteManager) run(ctx context.Context, opts *StartRunnerOptions) (c
 	cmd.WaitDelay = buildkiteStopWait
 
 	log.Logger().Infof("buildkite: running %s with BUILDKITE_AGENT_TOKEN and the job's variables %s", cmd, strings.Join(names, ", "))
-	err = cmd.Run()
+	launched := time.Now()
+	if b.Job.JobTokenRequired {
+		out := &buildkiteLogWriter{out: stdout, token: []byte(token)}
+		errOut := &buildkiteLogWriter{out: stderr, token: out.token}
+		cmd.Stdout, cmd.Stderr = out, errOut
+		err = cmd.Run()
+		err = errors.Join(err, out.Flush(), errOut.Flush())
+	} else {
+		err = cmd.Run()
+	}
 	if cmd.ProcessState == nil {
 		err = fmt.Errorf("could not start buildkite-agent: %w", err)
-		return cleanupReasonAgentFailed, cleanupDetailOf(err.Error()), err
+		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(err.Error())
+		return err
 	}
 	switch code := cmd.ProcessState.ExitCode(); code {
 	case 0:
+		// A canceled command can exit with code 0 after SIGQUIT.
+		if err == nil {
+			post.BuildkiteAgentExitedAt = time.Now().UTC()
+			if start != nil {
+				post.BuildkiteJobStart = readBuildkiteStart(start, b.Job.GetJobId(), *b.Job.LaunchAttempt, launched, post.BuildkiteAgentExitedAt)
+			}
+		}
 		log.Logger().Infof("buildkite: buildkite-agent exited with code 0")
-		return "", "", nil
+		return nil
 	case buildkiteJobNotAvailable:
 		log.Logger().Infof("buildkite: buildkite-agent exited with code %d: job %s is no longer available", code, b.Job.GetJobId())
-		return cleanupReasonJobNotAvailable, "", nil
+		// A rejected reservation can still leave a runnable job. Let the stack check its state.
+		if !b.Job.JobTokenRequired {
+			post.CleanupReason = cleanupReasonJobNotAvailable
+		}
+		return nil
 	default:
 		log.Logger().Errorf("buildkite: buildkite-agent exited with code %d: %v", code, err)
 		tail, err := fileTail(b.StderrFile, buildkiteStderrTail)
-		return cleanupReasonAgentFailed, cleanupDetailOf(tail), err
+		post.CleanupReason, post.CleanupDetail = cleanupReasonAgentFailed, cleanupDetailOf(tail)
+		return err
 	}
+}
+
+type buildkiteLogWriter struct {
+	out     io.Writer
+	token   []byte
+	pending []byte
+}
+
+func (w *buildkiteLogWriter) Write(p []byte) (int, error) {
+	data := p
+	if len(w.pending) != 0 {
+		data = append(w.pending, p...)
+	}
+	if bytes.Contains(data, w.token) {
+		data = bytes.ReplaceAll(data, w.token, []byte("[REDACTED]"))
+	}
+	// A pipe read can split a token anywhere. Hold only the suffix that could be its start.
+	end := len(data)
+	for i := max(0, end-len(w.token)+1); i < end; i++ {
+		if bytes.HasPrefix(w.token, data[i:]) {
+			end = i
+			break
+		}
+	}
+	_, err := w.out.Write(data[:end])
+	w.pending = append(w.pending[:0], data[end:]...)
+	return len(p), err
+}
+
+func (w *buildkiteLogWriter) Flush() error {
+	_, err := w.out.Write(w.pending)
+	w.pending = nil
+	return err
 }
 
 // cleanupDetailOf gives the last line of text that is not empty, with only printable characters and no Buildkite token.
@@ -262,21 +328,64 @@ func buildkiteCommand(ctx context.Context, b *BuildkiteOptions) *exec.Cmd {
 	return exec.CommandContext(ctx, "/bin/bash", append([]string{"-c", script, "buildkite-agent", imageEnvironment, b.Binary}, args...)...)
 }
 
-// reportJobStart calls the pre_hook, which tells the backend that the VM runs its job.
-func reportJobStart(ctx context.Context, agent *AgentOptions) error {
+type buildkiteGrant struct {
+	JobID     string    `json:"buildkite_job_id"`
+	Token     string    `json:"buildkite_job_acquisition_token"`
+	ExpiresAt time.Time `json:"buildkite_token_expires_at"`
+}
+
+// Only the runner manager requests a job token. Telemetry also reads allocation details.
+func reportJobStart(ctx context.Context, agent *AgentOptions, job *warpbuild.CommonsBuildkiteApplicationDetails) (string, error) {
+	body := []byte("{}")
+	var grant *buildkiteGrant
+	if job.JobTokenRequired {
+		if job.GetAgentToken() != "" || job.LaunchAttempt == nil || *job.LaunchAttempt < 0 || job.GetAgentName() != agent.ID || agent.RunnerVerificationToken == "" {
+			return "", errors.New("invalid Buildkite job token request")
+		}
+		var err error
+		body, err = json.Marshal(struct {
+			Attempt int    `json:"buildkite_launch_attempt"`
+			JobID   string `json:"buildkite_job_id"`
+		}{*job.LaunchAttempt, job.GetJobId()})
+		if err != nil {
+			return "", err
+		}
+		grant = &buildkiteGrant{}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, preHookWait)
 	defer cancel()
 	header := http.Header{"Authorization": {"Bearer " + agent.RunnerVerificationToken}}
 	for {
-		_, err := PostRunnerInstance(ctx, agent, "pre_hook", header, []byte("{}"))
+		resp, err := postRunnerInstance(ctx, agent, "pre_hook", header, body, grant)
 		if err == nil {
-			return nil
+			if grant == nil {
+				return job.GetAgentToken(), nil
+			}
+			if grant.JobID != job.GetJobId() || !grant.ExpiresAt.After(time.Now()) ||
+				!strings.HasPrefix(grant.Token, "bkjat_") || len(grant.Token) <= len("bkjat_") || strings.ContainsAny(grant.Token, "\x00\r\n\t ") {
+				return "", errors.New("invalid or expired Buildkite job token")
+			}
+			return grant.Token, nil
+		}
+		delay := preHookRetry
+		if grant != nil && resp != nil {
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode/100 != 5 {
+				return "", err
+			}
+			if after := resp.Header.Get("Retry-After"); after != "" {
+				if wait, parseErr := time.ParseDuration(after + "s"); parseErr == nil {
+					delay = max(delay, wait)
+				} else if when, parseErr := http.ParseTime(after); parseErr == nil {
+					delay = max(delay, time.Until(when))
+				}
+			}
 		}
 		log.Logger().Warnf("buildkite: pre_hook failed: %v", err)
 		select {
 		case <-ctx.Done():
-			return err
-		case <-time.After(preHookRetry):
+			return "", err
+		case <-time.After(delay):
 		}
 	}
 }
@@ -285,23 +394,68 @@ func reportJobStart(ctx context.Context, agent *AgentOptions) error {
 // of the generated client, so that the backend and anything in front of it see the same client in every call. Any
 // 2xx answer is a success, and the answer's body is closed.
 func PostRunnerInstance(ctx context.Context, agent *AgentOptions, route string, header http.Header, body []byte) (*http.Response, error) {
+	return postRunnerInstance(ctx, agent, route, header, body, nil)
+}
+
+func postRunnerInstance(ctx context.Context, agent *AgentOptions, route string, header http.Header, body []byte, grant *buildkiteGrant) (*http.Response, error) {
 	endpoint := fmt.Sprintf("%s/runners_instance/%s/%s", agent.HostURL, url.PathEscape(agent.ID), route)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		if grant != nil {
+			return nil, errors.New("invalid runner endpoint")
+		}
+		return nil, redact.URLError(err)
 	}
 	maps.Copy(req.Header, header)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", warpbuild.NewConfiguration().UserAgent)
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	client := &http.Client{Timeout: 10 * time.Second}
+	if grant != nil {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		if grant != nil {
+			return nil, errors.New("runner request failed")
+		}
+		return nil, redact.URLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(answer))
+		if grant == nil {
+			if detail := runnerHookDetail(agent, resp.Body); detail != "" {
+				return resp, fmt.Errorf("HTTP %d: %s", resp.StatusCode, detail)
+			}
+		}
+		return resp, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if grant != nil {
+		// Neither the reply nor JSON decoder errors may reach the log.
+		const limit = 16 << 10
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil {
+			return nil, errors.New("interrupted pre_hook response")
+		}
+		if len(data) > limit || json.Unmarshal(data, grant) != nil {
+			return resp, errors.New("invalid pre_hook response")
+		}
 	}
 	return resp, nil
+}
+
+// A partial response can cut a credential in half before we redact it.
+func runnerHookDetail(agent *AgentOptions, body io.Reader) string {
+	const limit = 1024
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(data) > limit {
+		return ""
+	}
+	detail := string(data)
+	for _, secret := range []string{agent.RunnerVerificationToken, agent.PollingSecret} {
+		if secret != "" {
+			detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
+		}
+	}
+	return cleanupDetailOf(strings.ReplaceAll(detail, "\n", " "))
 }
