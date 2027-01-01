@@ -13,7 +13,7 @@ import (
 // Buildkite runs pre-bootstrap after the start API succeeds but before user code.
 // A missing observation must never prevent the job from running.
 func observeBuildkiteStart(cmd *exec.Cmd, b *BuildkiteOptions) *os.File {
-	if !b.Job.JobTokenRequired || buildkiteHooksConfigured(cmd.Env, b.Binary) {
+	if buildkiteHooksConfigured(cmd.Env, b.Binary) {
 		return nil
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(b.PluginsPath), "hooks-")
